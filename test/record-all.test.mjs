@@ -34,6 +34,7 @@ const events = () => existsSync(join(DATA, 'events.jsonl'))
   cfg.allowRules = []
   cfg.learning = { enabled: false }
   cfg.riskyThreshold = 3
+  cfg.dangerFullAccessRequiresHuman = false
   writeFileSync(allowPath, JSON.stringify(cfg, null, 2) + '\n', 'utf8')
 }
 

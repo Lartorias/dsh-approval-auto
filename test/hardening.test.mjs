@@ -27,7 +27,7 @@ const {
   extractOperationFingerprint, matchRule, diffLines,
 } = mod
 const manifest = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
-assert.equal(manifest.version, '1.0.3')
+assert.equal(manifest.version, '1.0.4')
 const clientSrc = readFileSync(join(ROOT, 'client.js'), 'utf8')
 assert.match(clientSrc, /data-plugin-css', 'dsh-approval-auto'/)
 assert.doesNotMatch(clientSrc, /dsh-approval-gate-fork/)
@@ -42,6 +42,7 @@ const patchConfig = (mut) => {
   mut(cfg)
   writeFileSync(allowPath, JSON.stringify(cfg, null, 2) + '\n', 'utf8')
 }
+patchConfig((cfg) => { cfg.dangerFullAccessRequiresHuman = false })
 
 let currentPreset = 'auto-approve'
 let nextOutcome = 'unavailable'
@@ -246,7 +247,7 @@ assert.equal(readAllow().denyKeywords.includes('evil-origin'), false)
 r = await callRoute(routes.get('/api/auto-approve/setup'), { method: 'POST', headers: { origin: 'https://evil.example', host: '127.0.0.1:6180' } })
 assert.equal(r.code, 403)
 
-// ── 5. Learning: exact-hash rules only, no substring auto-approval ──
+// ── 5. Learning (non-danger-full-access modes): exact-hash rules only, no substring auto-approval ──
 patchConfig((cfg) => { cfg.allowRules = []; cfg.riskyThreshold = 2; cfg.learning = { enabled: true } })
 llmScript = neutralThenSimilarity()
 const J1 = 'adjust project-alpha/config.json layout for weekly maintenance'
@@ -254,16 +255,16 @@ const J2 = 'adjust project-alpha/config.json layout for quarterly release'
 llmRequests.length = 0
 
 nextOutcome = 'allowed-once'; nextCalls = 0
-out = await approvalHandler(req('edit', 'danger-full-access', J1), next)
+out = await approvalHandler(req('edit', 'workspace-write', J1), next)
 assert.equal(out, 'allowed-once'); assert.equal(nextCalls, 1)
 assert.equal(events().at(-1).kind, 'manual-approved'); assert.equal(events().at(-1).learningCount, 1)
 nextOutcome = 'allowed-once'; nextCalls = 0
-out = await approvalHandler(req('edit', 'danger-full-access', J1), next)
+out = await approvalHandler(req('edit', 'workspace-write', J1), next)
 assert.equal(nextCalls, 1); assert.equal(events().at(-1).learningCount, 2)
 
 // third identical justification: exact hash sample hit → auto allow + exactHash rule, no human call
 nextOutcome = 'unavailable'; nextCalls = 0
-out = await approvalHandler(req('edit', 'danger-full-access', J1), next)
+out = await approvalHandler(req('edit', 'workspace-write', J1), next)
 assert.equal(out, 'allowed-once'); assert.equal(nextCalls, 0)
 assert.equal(events().at(-1).verdict, 'fpHit')
 let learnedRule = readAllow().allowRules.find((x) => x.exactHash === extractOperationFingerprint(J1))
@@ -273,13 +274,13 @@ assert.equal(learnedRule.description.startsWith('自动沉淀：'), true)
 
 // different operation sharing the old project/file words must NOT auto-approve
 nextOutcome = 'unavailable'; nextCalls = 0
-out = await approvalHandler(req('edit', 'danger-full-access', J2), next)
+out = await approvalHandler(req('edit', 'workspace-write', J2), next)
 assert.equal(out, 'unavailable'); assert.equal(nextCalls, 1)
 assert.equal(events().at(-1).kind, 'manual-closed')
 
 // previously confirmed exact operation still matches the persisted exactHash rule after flash=neutral
 nextOutcome = 'unavailable'; nextCalls = 0
-out = await approvalHandler(req('edit', 'danger-full-access', J1), next)
+out = await approvalHandler(req('edit', 'workspace-write', J1), next)
 assert.equal(out, 'allowed-once'); assert.equal(nextCalls, 0)
 assert.equal(events().at(-1).verdict, 'learned')
 
@@ -288,16 +289,16 @@ const J3 = 'rotate project-beta/changelog notes for weekly release'
 const J4 = 'refresh project-beta/changelog notes for monthly release'
 const J5 = 'refresh project-beta/changelog notes for sprint release'
 nextOutcome = 'allowed-once'; nextCalls = 0
-await approvalHandler(req('edit_sim', 'danger-full-access', J3), next)
+await approvalHandler(req('edit_sim', 'workspace-write', J3), next)
 assert.equal(events().at(-1).learningCount, 1)
 nextOutcome = 'allowed-once'; nextCalls = 0
-await approvalHandler(req('edit_sim', 'danger-full-access', J3), next)
+await approvalHandler(req('edit_sim', 'workspace-write', J3), next)
 assert.equal(events().at(-1).learningCount, 2)
 
 simReply = 'NOT SAME'
 nextOutcome = 'cancelled'; nextCalls = 0
 const simCallsBefore = llmRequests.length
-out = await approvalHandler(req('edit_sim', 'danger-full-access', J4), next)
+out = await approvalHandler(req('edit_sim', 'workspace-write', J4), next)
 assert.equal(out, 'cancelled'); assert.equal(nextCalls, 1)
 assert.equal(events().at(-1).kind, 'manual-closed'); assert.equal(events().at(-1).outcome, 'cancelled')
 assert.equal(events().at(-1).path, 'neutral-confirm')
@@ -308,7 +309,7 @@ assert.match(audit(), /SIMDIFF edit_sim/)
 // positive SAME → auto allow this operation and persist an exactHash rule for this exact wording
 simReply = 'SAME'
 nextOutcome = 'unavailable'; nextCalls = 0
-out = await approvalHandler(req('edit_sim', 'danger-full-access', J5), next)
+out = await approvalHandler(req('edit_sim', 'workspace-write', J5), next)
 assert.equal(out, 'allowed-once'); assert.equal(nextCalls, 0)
 assert.equal(events().at(-1).verdict, 'flash-same')
 const simRule = readAllow().allowRules.find((x) => x.exactHash === extractOperationFingerprint(J5))
@@ -319,7 +320,7 @@ patchConfig((cfg) => { cfg.allowRules = []; cfg.learning = { enabled: false } })
 llmScript = neutralThenSimilarity()
 nextOutcome = 'allowed-once'; nextCalls = 0
 before = events().length
-out = await approvalHandler(req('edit_off', 'danger-full-access', 'renew project-gamma/cache notes for release'), next)
+out = await approvalHandler(req('edit_off', 'workspace-write', 'renew project-gamma/cache notes for release'), next)
 assert.equal(out, 'allowed-once'); assert.equal(nextCalls, 1)
 const offEvent = events().at(-1)
 assert.equal(offEvent.kind, 'manual-approved'); assert.equal(offEvent.learningCount, undefined)

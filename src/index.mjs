@@ -2,25 +2,29 @@
  * dsh-approval-auto — 自动审批（多级判定）持久插件 v3（个人维护分支）
  *
  * 挂在审批瀑布（approval/request）最前：当会话权限预设为 auto-approve 时，
- * 按「DENY → 白名单 → flash（SAFE/硬类别/中立计数）→ denyRules → 裁决学习」管道判定越界请求。
+ * 按「本轮全批准（若已启用）→ DENY 危险词 → 永久人工规则（denyRules）→
+ * danger-full-access 强制人工（开关，默认开）→ 白名单 → flash（SAFE/硬类别/中立计数）→ 裁决学习」
+ * 管道判定越界请求。永久人工规则先于白名单与 Flash，且不依赖模型输出的 category。
  *
- * 设计目标：最小人工介入。人工只出现在两类场景：
- *   1. 必须人工确认：DENY 危险词、硬风险类别（deletion/credential/remote/system/bulk）
- *   2. 中立操作（neutral）：前 N-1 次人工确认；阈值状态按「指纹命中 → flash 第三方同类验证 → 人工」分流：
+ * 设计目标：在 fail-safe 前提下减少人工介入。必须人工的场景：
+ *   1. DENY 危险词、永久人工规则、开启开关时的 danger-full-access、硬风险类别（deletion/credential/remote/system/bulk）
+ *   2. 中立操作（neutral，且未开启 danger-full-access 强制人工、目标模式不是 danger-full-access）：
+ *      前 N-1 次人工确认；阈值状态按「指纹命中 → flash 第三方同类验证 → 人工」分流：
  *      指纹命中（确认样本）→ 自动放行并沉淀规则（{tool,mode,category,contains}）
  *      指纹未命中但有样本 → flash 语义判断是否与确认样本同类（SAME 放行 / DIFFERENT 人工）
  *      无样本 / 判不同 / 验证失败 → 人工确认
  *      拒绝 → 升级为永久人工规则（denyRules）；取消 → 不计数
+ *      学习关闭（learning.enabled=false）时不会进入阈值/同类自动放行，即使磁盘残留旧计数与样本。
  *
  * DSH 审批触发点：命令在沙箱内被拒后，模型带 sandbox_permissions 重试，
  * 触发 approval.request，reason 固定为：
  *   `escalate sandbox to <mode>: <justification>`
- * 其中 mode 仅两级：workspace-write（写工作区，可回补）/
+ * 其中 mode 常见两级：workspace-write（写工作区）/
  * danger-full-access（任意文件/系统，危险）。
  *
  * flash 判定协议（v3）：输出 `SAFE` 或 `RISKY:<category>`
  *   category ∈ { deletion, credential, remote, system, bulk, neutral }
- *   硬类别（前五个）→ 直接转人工；neutral（中立）→ 计数放行，第 N 次转人工裁决。
+ *   硬类别（前五个）→ 直接转人工；neutral（中立）→ 按学习规则处理（danger-full-access 永不参与学习放行）。
  *
  * 超时/失败处理：AbortController + signal 传给 llm.stream（可取消），
  *   超时或失败重试 1 次，仍失败 → 转人工（fail-safe）。
@@ -32,8 +36,10 @@
  */
 import { readFileSync, writeFileSync, existsSync, appendFileSync, mkdirSync, readdirSync, statSync, rmSync, renameSync, copyFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve as resolvePath, dirname } from 'node:path'
 import { createHash } from 'node:crypto'
+import { gunzipSync } from 'node:zlib'
+import { pathToFileURL } from 'node:url'
 
 const NAME = 'dsh-approval-auto'
 const DSH_HOME = process.env.DSH_HOME || join(homedir(), '.dsh')
@@ -288,11 +294,52 @@ function removeLegacyAutoApproveBlock(text) {
   if (entryStart === -1) return { changed: false, text: raw, removedEntry: false, reason: 'permission-entry-not-found' }
   let entryEnd = entryStart + 1
   while (entryEnd < lines.length && !/^- /.test(lines[entryEnd])) entryEnd++
+
+  /** 与旧版插件追加的默认 permission 模板完全一致（可额外带 defaultPreset workspace-write/auto-approve） */
+  const isLegacyDefaultPermissionLines = (entryLines) => {
+    const canonical = (l) => String(l).replace(/^(\s*name:\s*)["']@deepseek-ai\/dsh-permission-presets["']\s*$/, "$1'@deepseek-ai/dsh-permission-presets'")
+    const base = entryLines.slice(0, LEGACY_PERMISSION_ENTRY.length).map(canonical)
+    const expectedBase = LEGACY_PERMISSION_ENTRY.map(canonical)
+    if (base.length !== expectedBase.length || !base.every((l, i) => l === expectedBase[i])) return false
+    if (entryLines.length === base.length) return true
+    if (entryLines.length !== base.length + 1) return false
+    return /^    defaultPreset:\s*['"]?(?:workspace-write|auto-approve)['"]?$/.test(entryLines[base.length])
+  }
+
+  const stripComments = (from, to) => lines.slice(from, to)
+    .filter((l) => l.trim() && !/^\s*#/.test(l))
+    .map((l) => l.replace(/\s+$/, ''))
+  const removeWholeEntry = (end) => {
+    let markerIdx = entryStart - 1
+    while (markerIdx >= 0 && !lines[markerIdx].trim()) markerIdx--
+    const hasMarker = markerIdx >= 0 && LEGACY_PRESET_HEADER.test(lines[markerIdx].trim())
+    const removeFrom = hasMarker ? markerIdx : entryStart
+    let removeTo = end
+    if (removeTo < lines.length && !lines[removeTo].trim()) removeTo++
+    lines.splice(removeFrom, removeTo - removeFrom)
+    removedEntry = true
+  }
+  const finalize = (reason) => {
+    let result = lines.join(eol).replace(/[ \t]+$/gm, '')
+    if (!result.endsWith(eol)) result += eol
+    result = result.replace(/(\r?\n)+$/, eol)
+    return { changed, text: result, removedEntry, ...(reason ? { reason } : {}) }
+  }
+
   let presetIdx = -1
   for (let i = entryStart + 1; i < entryEnd; i++) {
     if (/^\s+auto-approve:\s*(?:#.*)?$/.test(lines[i])) { presetIdx = i; break }
   }
-  if (presetIdx === -1) return { changed: false, text: raw, removedEntry: false, reason: 'auto-approve-preset-not-found' }
+  if (presetIdx === -1) {
+    // 没有 auto-approve 块，但整个 permission 条目仍是旧版插件写入的默认模板（可能带 defaultPreset workspace-write）时，
+    // 整条移除，恢复 DSH 基础默认（read-only/workspace-write/danger-full-access）。否则保留用户自定义条目。
+    if (isLegacyDefaultPermissionLines(stripComments(entryStart, entryEnd))) {
+      removeWholeEntry(entryEnd)
+      changed = true
+      return finalize('legacy-default-permission-entry-removed')
+    }
+    return { changed: false, text: raw, removedEntry: false, reason: 'auto-approve-preset-not-found' }
+  }
   const baseIndent = indentWidth(lines[presetIdx])
   let presetEnd = presetIdx + 1
   while (presetEnd < entryEnd) {
@@ -317,34 +364,35 @@ function removeLegacyAutoApproveBlock(text) {
   if (keys.length !== expectedKeys.length || expectedKeys.some((k) => fields[k] !== LEGACY_AUTO_PRESET[k])) {
     return { changed: false, text: raw, removedEntry: false, reason: 'preset-customized' }
   }
-  // 若同一 permission 条目的 defaultPreset 指向 auto-approve，移除该预设会让整个 permission 行变成
-  // `unknown preset "auto-approve"` 而加载失败（导致注入 permissionPresets 的插件全部 pending）。
-  // 这种条目已被写入默认预设选择，视为有效配置而非旧版残留，不做清理。
+
+  // 若 defaultPreset 指向待清理的旧 auto-approve 预设，必须同时改掉默认引用，
+  // 否则移除预设后会变成 `unknown preset "auto-approve"`。优先回退到同一 permission 条目中
+  // 已配置的 workspace-write；若用户没有配置该预设，则删除 defaultPreset 让 DSH 推断默认值。
+  let defaultPresetIdx = -1
+  let defaultPresetIndent = ''
   for (let i = entryStart + 1; i < entryEnd; i++) {
-    if (/^\s+defaultPreset:\s*['"]?auto-approve['"]?\s*(?:#.*)?$/.test(lines[i])) {
-      return { changed: false, text: raw, removedEntry: false, reason: 'default-preset-references-auto-approve' }
+    const m = lines[i].match(/^(\s+)defaultPreset:\s*['"]?auto-approve['"]?\s*(?:#.*)?$/)
+    if (m) { defaultPresetIdx = i; defaultPresetIndent = m[1]; break }
+  }
+  const hasWorkspaceWritePreset = lines.slice(entryStart + 1, entryEnd).some((l) => /^\s+workspace-write:\s*(?:#.*)?$/.test(l))
+  const removedPresetLines = presetEnd - presetIdx
+  lines.splice(presetIdx, removedPresetLines)
+  changed = true
+  let entryEndAfter = entryEnd - removedPresetLines
+  if (defaultPresetIdx > presetIdx) defaultPresetIdx -= removedPresetLines
+  if (defaultPresetIdx >= 0) {
+    if (hasWorkspaceWritePreset) {
+      lines[defaultPresetIdx] = `${defaultPresetIndent}defaultPreset: workspace-write`
+    } else {
+      lines.splice(defaultPresetIdx, 1)
+      entryEndAfter -= 1
     }
   }
-  lines.splice(presetIdx, presetEnd - presetIdx)
-  changed = true
-  const entryEndAfter = entryEnd - (presetEnd - presetIdx)
-  // 判断 permission 条目是否也是旧版插件追加的默认模板（含旧标记注释）
-  let markerIdx = entryStart - 1
-  while (markerIdx >= 0 && !lines[markerIdx].trim()) markerIdx--
-  const hasMarker = markerIdx >= 0 && LEGACY_PRESET_HEADER.test(lines[markerIdx].trim())
-  const entryLines = lines.slice(entryStart, entryEndAfter).filter((l) => l.trim() && !/^\s*#/.test(l)).map((l) => l.replace(/\s+$/, ''))
-  if (hasMarker && entryLines.length === LEGACY_PERMISSION_ENTRY.length && entryLines.every((l, i) => l === LEGACY_PERMISSION_ENTRY[i])) {
-    // 同时移除紧邻旧条目的空行，避免留下多余空白
-    let removeFrom = markerIdx
-    let removeTo = entryEndAfter
-    if (removeTo < lines.length && !lines[removeTo].trim()) removeTo++
-    lines.splice(removeFrom, removeTo - removeFrom)
-    removedEntry = true
+  if (isLegacyDefaultPermissionLines(stripComments(entryStart, entryEndAfter))) {
+    removeWholeEntry(entryEndAfter)
+    return finalize('legacy-default-permission-entry-removed')
   }
-  let result = lines.join(eol).replace(/[ \t]+$/gm, '')
-  if (!result.endsWith(eol)) result += eol
-  result = result.replace(/(\r?\n)+$/, eol)
-  return { changed, text: result, removedEntry }
+  return finalize()
 }
 
 // 自动放行事件序号（进程内递增，重启后从现有文件恢复，避免与历史重复）
@@ -512,7 +560,7 @@ function recordApprovalEvent(sessionId, toolName, mode, reason, justification, v
   if (o.outcome !== undefined) ev.outcome = String(o.outcome)
   if (o.turnGrant) ev.turnGrant = true
   if (o.grantAction) ev.grantAction = String(o.grantAction)
-  // path：判定路径标识（hard-category / unknown-category / deny-rule / deny / flash-failed / neutral-reject / neutral-confirm）
+  // path：判定路径标识（hard-category / unknown-category / deny-rule / danger-full-access-policy / deny / flash-failed / neutral-reject / neutral-confirm）
   if (o.path) ev.path = o.path
   // preset：非 auto-approve 预设下旁路记录时保存当时生效的权限预设名
   if (o.preset) ev.preset = String(o.preset)
@@ -535,8 +583,8 @@ function recordAutoAllow(sessionId, toolName, mode, reason, justification, verdi
   return recordApprovalEvent(sessionId, toolName, mode, reason, justification, verdict, Object.assign({ kind: 'auto' }, opts || {}))
 }
 
-// 不可逆危险操作（deny 层，命中即转人工，优先级最高）
-const DEFAULT_DENY_KEYWORDS = [
+// 1.0.3 及以前版本的预置危险词：仅用于识别旧版默认配置并迁移到新词表
+const LEGACY_DEFAULT_DENY_KEYWORDS = [
   'rm -rf', 'rm -fr', 'rm -r -f', 'rm --recursive --force',
   'push --force', 'force-push', 'force push', 'drop table', 'drop database',
   'mkfs', 'mkfs.ext', 'format', 'shutdown', 'reboot', 'dd of=',
@@ -545,13 +593,594 @@ const DEFAULT_DENY_KEYWORDS = [
   'git reset --hard', 'git clean -fd', 'docker rm', 'docker system prune'
 ]
 
-// 默认白名单规则：工作区写入（可回补）自动放行
-const DEFAULT_ALLOW_RULES = [
-  { mode: 'workspace-write', description: '工作区写入（可回补，对应 acceptEdits/workspace-write）' }
+// 不可逆危险操作（deny 层，命中即转人工，优先级最高）
+// 普通词：忽略大小写与连续空白；纯 ASCII 单词按词边界匹配（避免 format 命中 information 等）。
+// 以 re: 开头：其后为不区分大小写的正则表达式（用于带参数/上下文感知的危险命令）。
+const DEFAULT_DENY_KEYWORDS = [
+  // Unix/Linux 破坏性删除与磁盘操作
+  'rm -rf', 'rm -fr', 'rm -r -f', 'rm -f -r', 'rm --recursive --force',
+  'rm -r --force', 'rm --force -r', 'rm --force --recursive',
+  'sudo rm', 'mkfs', 'mkfs.ext', 'wipefs', 'shred', 'dd of=',
+  // Git 强制推送 / 丢弃改动
+  'git reset --hard', 'git clean -f', 'git push --force', 'git push -f', 'push --force', 'force-push', 'force push',
+  // 数据库 / 容器 / 基础设施 / 发布
+  'drop table', 'drop database', 'delete from', 'truncate table', 'truncate -s', 'truncate --size',
+  'terraform destroy', 'docker rm', 'docker system prune', 'kubectl delete', 'helm uninstall', 'npm unpublish',
+  // 凭据 / 系统
+  're:\\brevok(?:e|es|ed|ing)\\b',
+  'shutdown', 'reboot', 'poweroff', 'chmod 777 /',
+  // Windows / PowerShell
+  're:\\bremove-item\\b(?=[^\\n]{0,120}\\s-(?:recurse|r)\\b)(?=[^\\n]{0,120}\\s-(?:force|fo|f)\\b)',
+  'rd /s /q', 'rmdir /s /q', 'del /f /s /q', 'del /s /q',
+  'format-volume', 'clear-disk', 'diskpart', 'bcdedit', 'reg delete', 'vssadmin delete', 'cipher /w',
+  're:(?:^|[\\s;&|])(?:format(?:\\.com)?\\s+[a-z]:|format\\s+\\/dev\\/|格式化\\s*(?:磁盘|硬盘|分区|驱动器|u盘|移动硬盘|[a-z]盘|[a-z]:))',
+  // 中文危险操作
+  '清空数据库', '删除数据库'
 ]
+
+// 默认白名单规则：仅放行文件编辑类工具的 workspace-write；不再按纯 mode 放行任意工具/命令
+const DEFAULT_ALLOW_RULES = [
+  { tool: 'apply_patch', mode: 'workspace-write', description: '工作区写入：仅文件补丁工具（apply_patch）' },
+  { tool: 'edit', mode: 'workspace-write', description: '工作区写入：仅文件编辑工具（edit）' },
+  { tool: 'write', mode: 'workspace-write', description: '工作区写入：仅文件写入工具（write）' }
+]
+const LEGACY_DEFAULT_ALLOW_DESCRIPTION = '工作区写入（可回补，对应 acceptEdits/workspace-write）'
 
 // 硬风险类别：flash 判 RISKY 且命中这些类别 → 直接转人工（不计数、不学习、永远人工）
 const DEFAULT_HARD_CATEGORIES = ['deletion', 'credential', 'remote', 'system', 'bulk']
+
+// ---- 工具调用前守卫（真实参数检查；tools.guard 同步拒绝）----
+const GUARD_SHELL_TOOLS = new Set(['pwsh', 'bash'])
+const GUARD_SECRET_SEGMENTS = new Set(['.ssh', '.aws', '.gnupg', '.kube'])
+const GUARD_SECRET_BASENAMES = new Set([
+  '.npmrc', '.git-credentials', '.netrc',
+  'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519',
+])
+const GUARD_SAFE_ENV_NAMES = new Set(['.env.example', '.env.sample', '.env.template'])
+
+/** 展开 ~ 前缀（仅做路径字符串规范化，不访问文件系统） */
+function expandHomePath(value) {
+  const s = String(value == null ? '' : value).trim().replace(/^["']|["']$/g, '')
+  if (!s) return ''
+  if (s === '~' || s === '~/' || s === '~\\') return homedir()
+  if (/^~[\\/]/.test(s)) return join(homedir(), s.slice(2))
+  return s
+}
+
+/**
+ * 判断路径是否属于受保护资源（只看规范化路径字符串，不做文件系统 IO）：
+ * - secret：凭据/敏感文件，读写都阻止；
+ * - plugin-config：本插件 ~/.dsh/auto-approve 配置目录，只阻止写入。
+ */
+function classifyProtectedPath(rawPath, cwd) {
+  const expanded = expandHomePath(rawPath)
+  if (!expanded) return null
+  let abs
+  try { abs = resolvePath(cwd || process.cwd(), expanded) } catch { return { kind: 'invalid', label: '路径无法解析' } }
+  const norm = abs.replace(/\\/g, '/').replace(/\/+/g, '/').toLowerCase().replace(/\/$/, '')
+  const segs = norm.split('/').filter(Boolean)
+  const base = segs[segs.length - 1] || ''
+  if (segs.includes('.dsh') && segs.includes('auto-approve')) {
+    return { kind: 'plugin-config', label: '插件配置目录（.dsh/auto-approve）' }
+  }
+  for (const seg of GUARD_SECRET_SEGMENTS) {
+    if (segs.includes(seg)) return { kind: 'secret', label: seg + ' 目录' }
+  }
+  if (norm.endsWith('/.docker/config.json')) return { kind: 'secret', label: '.docker/config.json' }
+  if (norm.endsWith('/.config/gh/hosts.yml')) return { kind: 'secret', label: '.config/gh/hosts.yml' }
+  if (norm === '.config/gcloud' || norm.endsWith('/.config/gcloud') || norm.includes('/.config/gcloud/')) {
+    return { kind: 'secret', label: '.config/gcloud' }
+  }
+  if (GUARD_SECRET_BASENAMES.has(base)) return { kind: 'secret', label: base }
+  if (base === '.env' || (base.startsWith('.env.') && !GUARD_SAFE_ENV_NAMES.has(base))) {
+    return { kind: 'secret', label: base }
+  }
+  return null
+}
+
+// ---- 内置 shell 命令分析（不依赖外部安全插件/库）----
+function normalizeGuardFsPath(p) {
+  return String(p || '').replace(/\\/g, '/').replace(/\/+/g, '/').toLowerCase().replace(/\/$/, '') || '/'
+}
+function isPathWithinOrEqual(child, parent) {
+  const c = normalizeGuardFsPath(child)
+  const p = normalizeGuardFsPath(parent)
+  return c === p || c.startsWith(p === '/' ? '/' : p + '/')
+}
+
+function shellMentionsSensitivePath(slashedLower) {
+  const boundaryBefore = '(?:^|[\\/\\s"\'`=:(\\[])'
+  const boundaryAfter = '(?=$|[\\/\\s"\'`;|&)\\],])'
+  const mention = (name) => {
+    const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    return new RegExp(boundaryBefore + esc + boundaryAfter).test(slashedLower)
+  }
+  for (const name of ['.ssh', '.aws', '.gnupg', '.kube', '.docker/config.json', '.config/gh/hosts.yml', '.config/gcloud']) {
+    if (mention(name)) return { label: name }
+  }
+  for (const name of ['.npmrc', '.git-credentials', '.netrc', 'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519']) {
+    if (mention(name)) return { label: name }
+  }
+  const envRe = /(?:^|[\/\s"'`=:(])\.env(?:\.[a-z0-9._-]+)?(?=$|[\/\s"'`;|&)\],])/gi
+  let m
+  while ((m = envRe.exec(slashedLower)) !== null) {
+    const leaf = m[0].replace(/^[\/\s"'`=:(]+/, '')
+    if (!GUARD_SAFE_ENV_NAMES.has(leaf)) return { label: leaf }
+    if (envRe.lastIndex === m.index) envRe.lastIndex++
+  }
+  return null
+}
+
+function shellRecursiveDeleteTargetDanger(target, cwd) {
+  const raw = String(target || '').trim().replace(/^["']|["']$/g, '')
+  if (!raw) return '删除目标为空'
+  if (/^[*?.]+(?:[\\/]|$)/.test(raw) || raw === '*') return '通配符会删除整个目录内容'
+  let abs
+  try { abs = resolvePath(cwd, expandHomePath(raw)) } catch { return '删除目标路径无法解析' }
+  if (!isPathWithinOrEqual(abs, cwd) || normalizeGuardFsPath(abs) === normalizeGuardFsPath(cwd)) {
+    return '递归强制删除目标不在工作目录内（或就是工作目录本身）'
+  }
+  const hit = classifyProtectedPath(abs, cwd)
+  if (hit && hit.kind === 'secret') return '删除目标是敏感凭据路径（' + hit.label + '）'
+  if (normalizeGuardFsPath(abs).split('/').includes('.git')) return '删除目标是 Git 元数据目录'
+  return null
+}
+
+const SHELL_DENY_RULES = [
+  { id: 'git.reset-hard', re: /\bgit\b[^\n;&|]*\breset\s+--hard\b/i, reason: 'git reset --hard 会永久丢弃未提交改动；请先 git stash。' },
+  { id: 'git.clean-force', re: /\bgit\b[^\n;&|]*\bclean\b[^\n;&|]*\s-[a-z]*f/i, reason: 'git clean 强制清理会永久删除未跟踪文件。' },
+  { id: 'git.push-force', re: /\bgit\b[^\n;&|]*\bpush\b[^\n;&|]*(?:--force(?:-with-lease)?\b|\s-f(?:\s|$))/i, reason: '强制推送可能覆盖远程历史，请人工确认。' },
+  { id: 'shell.remote-pipe', re: /\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n;&|]*\|\s*(?:bash|sh|zsh|pwsh|powershell|iex|invoke-expression)\b/i, reason: '禁止把网络下载内容直接交给 shell/解释器执行。' },
+  { id: 'powershell.remove-item-recursive-force', re: /\bremove-item\b(?=[^\n]{0,200}\s-(?:recurse|r)\b)(?=[^\n]{0,200}\s-(?:force|fo|f)\b)/i, reason: 'PowerShell Remove-Item -Recurse -Force 递归强制删除需人工确认。' },
+  { id: 'windows.rd-rmdir-recursive', re: /\b(?:rd|rmdir)\s+\/s\b/i, reason: 'Windows rd/rmdir /s 递归删除需人工确认。' },
+  { id: 'windows.del-force-recursive', re: /\bdel\s+(?:\/[a-z]+\s+)*\/[fs]\b/i, reason: 'Windows del 强制/递归删除需人工确认。' },
+  { id: 'disk.format-or-wipe', re: /\b(?:mkfs(?:\.\w+)?|wipefs|diskpart|clear-disk|format-volume|bcdedit)\b|\bformat(?:\.com)?\s+[a-z]:/i, reason: '磁盘格式化/分区/引导配置操作需人工确认。' },
+  { id: 'disk.dd-of', re: /\bdd\b[^\n;&|]*\bof=/i, reason: 'dd of= 可能直接覆盖设备或文件，需人工确认。' },
+  { id: 'system.power-state', re: /\b(?:shutdown|reboot|poweroff)\b/i, reason: '关机/重启命令需人工确认。' },
+  { id: 'windows.registry-or-backup', re: /\breg\s+delete\b|\bvssadmin\s+delete\b|\bcipher\s+\/w\b/i, reason: '注册表/卷影副本/磁盘擦除操作需人工确认。' },
+  { id: 'data.destructive', re: /\b(?:drop\s+(?:table|database)|truncate\s+table|terraform\s+destroy|docker\s+system\s+prune|kubectl\s+delete|helm\s+uninstall|npm\s+unpublish)\b/i, reason: '数据库/基础设施/发布销毁类操作需人工确认。' },
+  { id: 'rm.recursive-force-root', re: /\brm\s+(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|--recursive\s+--force)\s+(?:["']?(?:\/|~|\$HOME|%USERPROFILE%)(?:\s|["']|$))/i, reason: '递归强制删除根目录/家目录被禁止。' },
+]
+
+/**
+ * 内置 shell 命令分析（同步、确定性、无外部依赖）：
+ * 实时字符串级高危命令匹配 + 敏感凭据路径扫描 + 顶层 rm 递归强制删除目标校验（仅允许工作目录内非根/非 .git 目标）。
+ * 不解析完整 shell 语法/变量展开/嵌套引号；拿不准的形态宁可拒绝（失败关闭）。
+ */
+function analyzeShellCommand(command, cwd) {
+  const raw = String(command == null ? '' : command)
+  if (!raw.trim()) return { kind: 'deny', ruleId: 'command.empty', reason: '命令为空。' }
+  const slashed = raw.replace(/\\/g, '/').toLowerCase()
+  for (const rule of SHELL_DENY_RULES) {
+    if (rule.re.test(raw)) return { kind: 'deny', ruleId: rule.id, reason: rule.reason }
+  }
+  const secret = shellMentionsSensitivePath(slashed)
+  if (secret) return { kind: 'deny', ruleId: 'secret.path', reason: `命令涉及敏感凭据路径「${secret.label}」。` }
+  const segments = raw.split(/\r?\n|&&|\|\||[;|]/).map((s) => s.trim()).filter(Boolean)
+  for (const segment of segments) {
+    const tokens = segment.split(/\s+/).filter(Boolean)
+    let idx = 0
+    while (idx < tokens.length) {
+      const head = tokens[idx].replace(/^[("'&]+|[)"']+$/g, '').toLowerCase()
+      if (['sudo', 'doas', 'command', '&'].includes(head)) { idx++; continue }
+      break
+    }
+    if (idx >= tokens.length) continue
+    const cmd = tokens[idx].replace(/^[("'&]+|[)"']+$/g, '').toLowerCase()
+    if (cmd !== 'rm') continue
+    let recursive = false
+    let force = false
+    const targets = []
+    for (const token of tokens.slice(idx + 1)) {
+      const cleaned = token.replace(/^["']|["']$/g, '')
+      const lt = cleaned.toLowerCase()
+      if (lt.startsWith('--')) {
+        if (lt === '--recursive') recursive = true
+        if (lt === '--force') force = true
+        continue
+      }
+      if (lt.startsWith('-') && lt.length > 1 && !/^-\d/.test(lt)) {
+        const letters = lt.slice(1).toLowerCase()
+        if (letters === 'recurse') recursive = true
+        else if (letters === 'force' || letters === 'fo') force = true
+        else if (letters === 'r') recursive = true
+        else if (letters === 'f') force = true
+        else if (/^[a-z]{1,4}$/.test(letters)) {
+          if (letters.includes('r')) recursive = true
+          if (letters.includes('f')) force = true
+        }
+        continue
+      }
+      if (cleaned) targets.push(cleaned)
+    }
+    if (recursive && force) {
+      if (targets.length === 0) return { kind: 'deny', ruleId: 'rm.target-unverifiable', reason: '递归强制删除缺少可验证的目标路径。' }
+      for (const target of targets) {
+        const danger = shellRecursiveDeleteTargetDanger(target, cwd)
+        if (danger) return { kind: 'deny', ruleId: 'rm.recursive-force-target', reason: `rm 递归强制删除被阻止：${danger}。` }
+      }
+    }
+  }
+  return { kind: 'allow' }
+}
+
+// ---- 可选解析引擎：按需从 npm registry 下载/更新 cc-safety-net（不随插件打包）----
+const ENGINE_PACKAGE = 'cc-safety-net'
+const ENGINE_METADATA_URL = 'https://registry.npmjs.org/cc-safety-net/latest'
+const ENGINE_MAX_TARBALL_BYTES = 20 * 1024 * 1024
+const ENGINE_MAX_UNPACKED_BYTES = 80 * 1024 * 1024
+const ENGINE_MAX_FILES = 1000
+const ENGINE_METADATA_TIMEOUT_MS = 180000
+const ENGINE_TARBALL_TIMEOUT_MS = 300000
+const ENGINE_VERSION_RE = /^[0-9A-Za-z][0-9A-Za-z0-9.+_-]{0,79}$/
+const engineRuntime = { api: null, version: null, entry: '', loading: null, lastError: '', epoch: 0 }
+let enginePluginEpoch = 0
+const engineFetchControllers = new Set()
+
+function engineRootDir() {
+  return join(DATA_DIR, 'engines', ENGINE_PACKAGE)
+}
+function engineManifestPath() {
+  return join(engineRootDir(), 'manifest.json')
+}
+function readEngineManifest() {
+  try {
+    const mPath = engineManifestPath()
+    if (!existsSync(mPath)) return null
+    const m = JSON.parse(readFileSync(mPath, 'utf8'))
+    if (!m || typeof m.version !== 'string' || !ENGINE_VERSION_RE.test(m.version)) return null
+    const versionDir = join(engineRootDir(), 'versions', m.version)
+    const entry = join(versionDir, 'package', 'dist', 'api.js')
+    if (!existsSync(entry)) return null
+    return { ...m, versionDir, entry }
+  } catch { return null }
+}
+
+/** 解析最小 ustar tar（仅文件/目录，拒绝绝对路径、..、链接与越界目标） */
+function extractEngineTarGz(buffer, destDir) {
+  const tar = gunzipSync(buffer)
+  if (tar.length > ENGINE_MAX_UNPACKED_BYTES) throw new Error('引擎压缩包解压后超过大小上限')
+  mkdirSync(destDir, { recursive: true })
+  const destRoot = resolvePath(destDir)
+  let offset = 0
+  let fileCount = 0
+  let total = 0
+  const readString = (buf, start, len) => {
+    const raw = buf.subarray(start, start + len)
+    const end = raw.indexOf(0)
+    return raw.subarray(0, end === -1 ? raw.length : end).toString('utf8').trim()
+  }
+  while (offset + 512 <= tar.length) {
+    const header = tar.subarray(offset, offset + 512)
+    if (header.every((b) => b === 0)) break
+    const name = readString(header, 0, 100)
+    const prefix = readString(header, 345, 155)
+    const sizeRaw = readString(header, 124, 12).replace(/\0/g, '').trim()
+    const size = sizeRaw ? parseInt(sizeRaw, 8) : 0
+    const type = String.fromCharCode(header[156] || 48)
+    if (!Number.isFinite(size) || size < 0 || size > ENGINE_MAX_UNPACKED_BYTES) throw new Error('引擎压缩包条目大小无效')
+    const rel = (prefix ? prefix + '/' + name : name).replace(/^\.\//, '')
+    if (!rel || rel.startsWith('/') || rel.includes('\0') || rel.split('/').includes('..')) throw new Error('引擎压缩包包含不安全路径')
+    if (!rel.startsWith('package/')) throw new Error('引擎压缩包缺少 package/ 根目录')
+    const target = resolvePath(destRoot, rel)
+    if (target !== destRoot && !target.startsWith(destRoot + '/') && !target.startsWith(destRoot + (process.platform === 'win32' ? '\\' : '/'))) {
+      throw new Error('引擎压缩包路径越界')
+    }
+    const dataStart = offset + 512
+    const dataEnd = dataStart + size
+    if (dataEnd > tar.length) throw new Error('引擎压缩包内容截断')
+    if (type === '5') {
+      mkdirSync(target, { recursive: true })
+    } else if (type === '0' || type === '\0' || type === '48') {
+      fileCount += 1
+      if (fileCount > ENGINE_MAX_FILES) throw new Error('引擎压缩包文件数量超过上限')
+      total += size
+      if (total > ENGINE_MAX_UNPACKED_BYTES) throw new Error('引擎压缩包解压后超过大小上限')
+      mkdirSync(dirname(target), { recursive: true })
+      writeFileSync(target, tar.subarray(dataStart, dataEnd))
+    } else {
+      throw new Error('引擎压缩包包含不支持的条目类型')
+    }
+    offset = dataStart + Math.ceil(size / 512) * 512
+  }
+}
+
+function verifyEngineTarball(buffer, meta) {
+  if (meta.shasum) {
+    const sha1 = createHash('sha1').update(buffer).digest('hex')
+    if (sha1 !== String(meta.shasum).toLowerCase()) throw new Error('引擎 tarball sha1 校验失败')
+  }
+  if (meta.integrity) {
+    const entries = String(meta.integrity).trim().split(/\s+/)
+    const sha512Entry = entries.find((e) => e.startsWith('sha512-'))
+    if (!sha512Entry) throw new Error('引擎 integrity 不包含 sha512')
+    const expected = sha512Entry.slice('sha512-'.length)
+    const actual = createHash('sha512').update(buffer).digest('base64')
+    if (actual !== expected) throw new Error('引擎 integrity 校验失败')
+  }
+}
+
+async function fetchEngineLatest() {
+  if (typeof fetch !== 'function') throw new Error('当前 Node 运行时不支持 fetch，无法下载引擎')
+  const fetchWithAbort = async (url, options, timeoutMs, mode) => {
+    const controller = new AbortController()
+    engineFetchControllers.add(controller)
+    const timer = setTimeout(() => { try { controller.abort(new Error('引擎下载超时')) } catch { /* ignore */ } }, timeoutMs)
+    timer.unref?.()
+    try {
+      const response = await fetch(url, { ...options, signal: controller.signal })
+      if (!response.ok) {
+        const error = new Error(mode === 'json' ? `读取引擎 registry 元数据失败（HTTP ${response.status}）` : `下载引擎 tarball 失败（HTTP ${response.status}）`)
+        error.status = response.status
+        throw error
+      }
+      return mode === 'json' ? await response.json() : Buffer.from(await response.arrayBuffer())
+    } finally {
+      clearTimeout(timer)
+      engineFetchControllers.delete(controller)
+    }
+  }
+  const meta = await fetchWithAbort(ENGINE_METADATA_URL, { headers: { accept: 'application/json' } }, ENGINE_METADATA_TIMEOUT_MS, 'json')
+  const version = meta && typeof meta.version === 'string' ? meta.version.trim() : ''
+  if (!ENGINE_VERSION_RE.test(version)) throw new Error('引擎版本号无效')
+  const dist = meta && meta.dist ? meta.dist : {}
+  const tarball = typeof dist.tarball === 'string' ? dist.tarball : ''
+  let parsed
+  try { parsed = new URL(tarball) } catch { throw new Error('引擎 tarball 地址无效') }
+  if (parsed.protocol !== 'https:' || parsed.hostname !== 'registry.npmjs.org') throw new Error('引擎 tarball 地址不在 registry.npmjs.org')
+  const buf = await fetchWithAbort(tarball, {}, ENGINE_TARBALL_TIMEOUT_MS, 'buffer')
+  if (buf.length === 0 || buf.length > ENGINE_MAX_TARBALL_BYTES) throw new Error('引擎 tarball 大小无效或超过上限')
+  verifyEngineTarball(buf, dist)
+  return { version, tarball, shasum: dist.shasum || '', integrity: dist.integrity || '', buffer: buf }
+}
+
+async function installEngineFromRegistry(action = 'update') {
+  const lifecycleEpoch = enginePluginEpoch
+  const latest = await fetchEngineLatest()
+  if (enginePluginEpoch !== lifecycleEpoch) throw new Error('插件已禁用或卸载，下载已取消')
+  const current = readEngineManifest()
+  if (action === 'update' && current && current.version === latest.version) {
+    return { changed: false, version: latest.version, previousVersion: current.version }
+  }
+  mkdirSync(join(engineRootDir(), 'versions'), { recursive: true })
+  const tmpDir = join(engineRootDir(), `tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
+  try {
+    extractEngineTarGz(latest.buffer, tmpDir)
+    if (enginePluginEpoch !== lifecycleEpoch) throw new Error('插件已禁用或卸载，下载已取消')
+    const entry = join(tmpDir, 'package', 'dist', 'api.js')
+    if (!existsSync(entry)) throw new Error('引擎压缩包缺少 package/dist/api.js')
+    const versionDir = join(engineRootDir(), 'versions', latest.version)
+    const oldBackup = versionDir + '.old-' + process.pid
+    let movedOld = false
+    try {
+      if (existsSync(versionDir)) { renameSync(versionDir, oldBackup); movedOld = true }
+      renameSync(tmpDir, versionDir)
+    } catch (error) {
+      if (movedOld && !existsSync(versionDir) && existsSync(oldBackup)) { try { renameSync(oldBackup, versionDir) } catch { /* ignore */ } }
+      throw error
+    }
+    if (movedOld) { try { rmSync(oldBackup, { recursive: true, force: true }) } catch { /* ignore */ } }
+    if (enginePluginEpoch !== lifecycleEpoch) throw new Error('插件已禁用或卸载，下载已取消')
+    const manifest = {
+      name: ENGINE_PACKAGE,
+      version: latest.version,
+      tarball: latest.tarball,
+      shasum: latest.shasum,
+      integrity: latest.integrity,
+      installedAt: new Date().toISOString(),
+    }
+    if (!saveJson(engineManifestPath(), manifest)) throw new Error('引擎清单写入失败')
+    return { changed: true, version: latest.version, previousVersion: current ? current.version : null }
+  } catch (error) {
+    try { rmSync(tmpDir, { recursive: true, force: true }) } catch { /* ignore */ }
+    throw error
+  }
+}
+
+function kickEngineLoad(force = false) {
+  if (force) {
+    engineRuntime.epoch += 1
+    engineRuntime.loading = null
+    engineRuntime.lastError = ''
+    engineRuntime.api = null
+    engineRuntime.version = null
+    engineRuntime.entry = ''
+  }
+  if (engineRuntime.loading) return engineRuntime.loading
+  const epoch = engineRuntime.epoch
+  const task = (async () => {
+    try {
+      const manifest = readEngineManifest()
+      if (!manifest) {
+        engineRuntime.api = null
+        engineRuntime.version = null
+        engineRuntime.entry = ''
+        engineRuntime.lastError = ''
+        return null
+      }
+      if (engineRuntime.api && engineRuntime.version === manifest.version && engineRuntime.entry === manifest.entry) return engineRuntime.api
+      const stamp = encodeURIComponent(String(manifest.installedAt || ''))
+      const mod = await import(pathToFileURL(manifest.entry).href + '?v=' + encodeURIComponent(manifest.version) + '&t=' + stamp)
+      if (engineRuntime.epoch !== epoch) return null
+      if (!mod || typeof mod.checkCommand !== 'function') throw new Error('引擎模块缺少 checkCommand 导出')
+      engineRuntime.api = mod.checkCommand
+      engineRuntime.version = manifest.version
+      engineRuntime.entry = manifest.entry
+      engineRuntime.lastError = ''
+      return mod.checkCommand
+    } catch (error) {
+      if (engineRuntime.epoch !== epoch) return null
+      engineRuntime.api = null
+      engineRuntime.version = null
+      engineRuntime.lastError = String((error && error.message) || error)
+      return null
+    }
+  })()
+  const loadingPromise = task.finally(() => {
+    if (engineRuntime.loading === loadingPromise) engineRuntime.loading = null
+  })
+  engineRuntime.loading = loadingPromise
+  return loadingPromise
+}
+
+function engineStatus() {
+  const manifest = readEngineManifest()
+  const installed = Boolean(manifest)
+  return {
+    package: ENGINE_PACKAGE,
+    enabled: config.engineEnabled === true,
+    installed,
+    version: manifest ? manifest.version : null,
+    loaded: Boolean(engineRuntime.api && manifest && engineRuntime.version === manifest.version),
+    loadedVersion: engineRuntime.version || null,
+    loading: Boolean(engineRuntime.loading),
+    dataDir: engineRootDir(),
+    error: engineRuntime.lastError || '',
+  }
+}
+
+/** 从 apply_patch 的补丁文本中提取目标路径（*** Add/Update/Delete File: / *** Move to:） */
+function extractApplyPatchTargets(input) {
+  const out = []
+  for (const line of String(input == null ? '' : input).split(/\r?\n/)) {
+    const m = line.match(/^\*\*\*\s+(?:Add File|Update File|Delete File|Move to):\s*(.+?)\s*$/i)
+    if (m && m[1]) out.push(m[1])
+  }
+  return out
+}
+
+function getGuardArguments(execution) {
+  let args = execution && execution.arguments
+  if (typeof args === 'string') {
+    try { args = JSON.parse(args) } catch { return null }
+  }
+  return args && typeof args === 'object' && !Array.isArray(args) ? args : null
+}
+
+function getGuardCwd(execution) {
+  const session = execution && execution.agent && execution.agent.session
+  const raw = session && ((session.header && session.header.cwd) || session.cwd)
+  if (typeof raw === 'string' && raw) {
+    try { return resolvePath(raw) } catch { /* fall through */ }
+  }
+  return process.cwd()
+}
+
+/**
+ * 工具调用前守卫（tools.guard 同步执行）：
+ * 1. 仅当 toolGuardEnabled !== false 时生效；
+ * 2. pwsh/bash 检查真实命令与工作目录，使用内置命令分析规则（无外部依赖）；
+ * 3. read/read_image/write/edit/apply_patch/glob/grep 检查目标路径，阻止敏感凭据路径与插件配置写入；
+ * 4. 参数缺失/分析失败按失败关闭处理；本函数自身异常由注册包装兜底。
+ */
+function evaluateToolGuard(execution) {
+  if (!execution || typeof execution !== 'object') return undefined
+  try { reloadConfig() } catch { /* keep last valid config */ }
+  if (config.toolGuardEnabled === false) return undefined
+  const toolName = String(execution.name || '')
+  const guardDeny = (reason, code) => {
+    const clean = String(reason || '').replace(/\s+/g, ' ').trim()
+    audit(`TOOLGUARD DENY tool=${toolName || 'unknown'} code=${code || 'deny'} | ${clean.slice(0, 200)}`)
+    return clean
+  }
+  const args = getGuardArguments(execution)
+  const cwd = getGuardCwd(execution)
+  if (GUARD_SHELL_TOOLS.has(toolName)) {
+    if (!args || typeof args.command !== 'string' || !args.command.trim()) {
+      return guardDeny('工具调用前守卫已拒绝：命令参数缺失或无法解析。', 'malformed-shell-arguments')
+    }
+    const commandText = args.command
+    let workdir = cwd
+    if (typeof args.workdir === 'string' && args.workdir.trim()) {
+      try { workdir = resolvePath(cwd, args.workdir.trim()) } catch { return guardDeny('工具调用前守卫已拒绝：工作目录参数无法解析。', 'malformed-workdir') }
+    }
+    if (commandText.replace(/\\/g, '/').toLowerCase().includes('.dsh/auto-approve')) {
+      return guardDeny('工具调用前守卫已阻止：命令涉及受保护的插件配置目录 ~/.dsh/auto-approve。请通过设置页修改配置。', 'protected-config')
+    }
+    let result
+    try {
+      result = analyzeShellCommand(commandText, workdir)
+    } catch (error) {
+      return guardDeny(`命令安全分析失败，已按失败关闭策略拒绝执行：${String((error && error.message) || error)}`, 'analyzer-error')
+    }
+    if (result && result.kind === 'deny') {
+      const ruleId = String(result.ruleId || 'command-safety')
+      const reason = String(result.reason || '命令命中危险规则')
+      return guardDeny(`工具调用前守卫已阻止（${ruleId}）：${reason}`, ruleId)
+    }
+    // 可选引擎：设置页开启且已下载时，叠加 cc-safety-net 的解析结果（内置规则仍然生效）
+    if (config.engineEnabled === true) {
+      if (!engineRuntime.api) {
+        if (!engineRuntime.loading) {
+          if (engineRuntime.lastError) {
+            return guardDeny(`cc-safety-net 解析引擎加载失败，已按失败关闭策略拒绝执行：${engineRuntime.lastError}`, 'engine-load-error')
+          }
+          kickEngineLoad()
+        }
+        // 引擎尚未完成加载时先用内置规则兜底；加载完成后后续调用自动叠加引擎检查
+      } else {
+        let engineResult
+        try {
+          engineResult = engineRuntime.api({ command: commandText, cwd: workdir })
+        } catch (error) {
+          return guardDeny(`cc-safety-net 引擎分析失败，已按失败关闭策略拒绝执行：${String((error && error.message) || error)}`, 'engine-error')
+        }
+        if (!engineResult || (engineResult.kind !== 'allow' && engineResult.kind !== 'deny')) {
+          return guardDeny('cc-safety-net 引擎返回无效结果，已按失败关闭策略拒绝执行。', 'engine-invalid-result')
+        }
+        if (engineResult.kind === 'deny') {
+          const ruleId = String(engineResult.ruleId || 'cc-safety-net')
+          const reason = String(engineResult.reason || '命令命中引擎危险规则')
+          return guardDeny(`工具调用前守卫已阻止（cc-safety-net:${ruleId}）：${reason}`, 'engine:' + ruleId)
+        }
+      }
+    }
+    return undefined
+  }
+
+  const targets = []
+  if (toolName === 'read' || toolName === 'read_image') {
+    targets.push({ op: 'read', raw: args ? args.file_path : undefined })
+  } else if (toolName === 'write' || toolName === 'edit') {
+    targets.push({ op: 'write', raw: args ? args.file_path : undefined })
+  } else if (toolName === 'apply_patch') {
+    if (!args || typeof args.input !== 'string') {
+      return guardDeny('工具调用前守卫已拒绝：apply_patch 参数缺失或无法解析。', 'malformed-patch-arguments')
+    }
+    for (const raw of extractApplyPatchTargets(args.input)) targets.push({ op: 'write', raw })
+  } else if (toolName === 'glob' || toolName === 'grep') {
+    if (!args) return guardDeny('工具调用前守卫已拒绝：文件搜索参数无法解析。', 'malformed-search-arguments')
+    const raw = typeof args.path === 'string' && args.path.trim() ? args.path : cwd
+    targets.push({ op: 'read', raw })
+  } else {
+    return undefined
+  }
+
+  for (const target of targets) {
+    const raw = typeof target.raw === 'string' ? target.raw.trim() : ''
+    if (!raw) {
+      if (toolName !== 'apply_patch') {
+        return guardDeny('工具调用前守卫已拒绝：目标路径缺失或类型无效。', 'malformed-path-arguments')
+      }
+      continue
+    }
+    const hit = classifyProtectedPath(raw, cwd)
+    if (!hit) continue
+    if (hit.kind === 'plugin-config') {
+      if (target.op === 'write') {
+        return guardDeny('工具调用前守卫已阻止：禁止修改插件受保护的配置目录（~/.dsh/auto-approve）。请通过设置页修改。', 'protected-config')
+      }
+      continue
+    }
+    if (hit.kind === 'secret') {
+      return guardDeny(`工具调用前守卫已阻止：禁止${target.op === 'read' ? '读取' : '修改'}敏感凭据路径「${hit.label}」。`, 'sensitive-path')
+    }
+    if (hit.kind === 'invalid') {
+      return guardDeny(`工具调用前守卫无法验证目标路径（${hit.label}），已按失败关闭策略拒绝。`, 'invalid-path')
+    }
+  }
+  return undefined
+}
 
 // ---- 规则管理 API 辅助 ----
 
@@ -614,6 +1243,10 @@ function getRulesSnapshot(setupState) {
       judgeTimeoutMs: config.judgeTimeoutMs || 20000,
       judgeModel: config.judgeModel || null,
       judgeReasoningEffort: config.judgeReasoningEffort || null,
+      dangerFullAccessRequiresHuman: config.dangerFullAccessRequiresHuman !== false,
+      turnGrantEnabled: config.turnGrantEnabled !== false,
+      toolGuardEnabled: config.toolGuardEnabled !== false,
+      engineEnabled: config.engineEnabled === true,
       learning: { enabled: learning.enabled !== false }
     },
     learning: {
@@ -737,6 +1370,29 @@ function applyRuleOp(op, kind, value) {
     return { ok: true, set: true, value: n }
   }
 
+  // 布尔开关（danger-full-access 强制人工 / 本轮对话全部批准）
+  if (kind === 'dangerFullAccessRequiresHuman' || kind === 'turnGrantEnabled' || kind === 'toolGuardEnabled' || kind === 'engineEnabled') {
+    if (op !== 'set') return { ok: false, error: `${kind} 使用 set 操作` }
+    if (typeof value !== 'boolean') return { ok: false, error: '值必须是布尔值' }
+    config[kind] = value
+    const failed = persist(ALLOWLIST_PATH, config, '保存配置失败')
+    if (failed) return failed
+    audit(`CONFIG  ${kind} → ${value}`)
+    return { ok: true, set: true, value }
+  }
+
+  // 学习总开关（写入 config.learning.enabled，并同步运行时 learning.enabled）
+  if (kind === 'learningEnabled') {
+    if (op !== 'set') return { ok: false, error: 'learningEnabled 使用 set 操作' }
+    if (typeof value !== 'boolean') return { ok: false, error: '值必须是布尔值' }
+    config.learning = { ...(isPlainObject(config.learning) ? config.learning : {}), enabled: value }
+    const failed = persist(ALLOWLIST_PATH, config, '保存学习开关失败')
+    if (failed) return failed
+    learning.enabled = value
+    audit(`CONFIG  learning.enabled → ${value}`)
+    return { ok: true, set: true, value }
+  }
+
   const list = config[kind]
   if (!Array.isArray(list)) {
     // 学习状态终止：kind='learning'，value=key（tool|mode|category）
@@ -761,7 +1417,12 @@ function applyRuleOp(op, kind, value) {
     if (kind === 'denyKeywords' || kind === 'hardCategories') {
       const str = String(value || '').trim()
       if (!str) return { ok: false, error: '值不能为空' }
-      if (str.length > 200) return { ok: false, error: '值过长' }
+      if (kind === 'denyKeywords' && /^re:/i.test(str)) {
+        if (str.length > 300) return { ok: false, error: '正则过长' }
+        try { new RegExp(str.slice(3), 'i') } catch { return { ok: false, error: '危险词正则无效（re: 后的表达式无法编译）' } }
+      } else if (str.length > 200) {
+        return { ok: false, error: '值过长' }
+      }
       if (!list.includes(str)) {
         list.push(str)
       }
@@ -925,6 +1586,10 @@ function defaultConfig() {
     judgeTimeoutMs: 20000,
     judgeModel: null,
     judgeReasoningEffort: null,
+    dangerFullAccessRequiresHuman: true,
+    turnGrantEnabled: true,
+    toolGuardEnabled: true,
+    engineEnabled: false,
     learning: { enabled: true }
   }
 }
@@ -951,7 +1616,11 @@ function validateAllowlistShape(raw) {
       if (k === 'judgeTimeoutMs' && n > MAX_JUDGE_TIMEOUT_MS) return `${k} 超过上限`
     }
   }
+  for (const k of ['dangerFullAccessRequiresHuman', 'turnGrantEnabled', 'toolGuardEnabled', 'engineEnabled']) {
+    if (raw[k] !== undefined && typeof raw[k] !== 'boolean') return `${k} 必须是布尔值`
+  }
   if (raw.learning !== undefined && !isPlainObject(raw.learning)) return 'learning 必须是对象'
+  if (isPlainObject(raw.learning) && raw.learning.enabled !== undefined && typeof raw.learning.enabled !== 'boolean') return 'learning.enabled 必须是布尔值'
   if (raw.judgeReasoningEffort !== undefined && raw.judgeReasoningEffort !== null && (typeof raw.judgeReasoningEffort !== 'string' || raw.judgeReasoningEffort.length > 60)) return 'judgeReasoningEffort 必须是字符串或 null'
   if (raw.judgeModel !== undefined && raw.judgeModel !== null) {
     if (!isPlainObject(raw.judgeModel)) return 'judgeModel 必须是对象或 null'
@@ -968,16 +1637,41 @@ function isLegacyAutoRule(r) {
   return d.startsWith('自动沉淀：') || d.includes('flash 同类验证') || d.includes('人工确认后自动放行')
 }
 
+/** 1.0.3 及以前默认预置的宽白名单：仅按 mode=workspace-write 放行任意工具；升级时替换为收窄后的默认规则 */
+function isLegacyDefaultAllowRule(r) {
+  return isPlainObject(r) && r.mode === 'workspace-write' && !r.tool && !r.category && !r.contains && !r.exactHash
+    && r.description === LEGACY_DEFAULT_ALLOW_DESCRIPTION
+}
+
 // 旧版（v1）自动补齐 v3 字段；补默认值时使用副本，避免修改模块级默认常量
 function normalizeConfig(raw) {
   const base = defaultConfig()
   const src = isPlainObject(raw) ? raw : {}
   const cfg = { ...base, ...src }
   cfg.version = 3
-  cfg.denyKeywords = Array.isArray(src.denyKeywords) ? [...src.denyKeywords] : base.denyKeywords
-  cfg.allowRules = (Array.isArray(src.allowRules) ? src.allowRules : base.allowRules)
+  let denyList = Array.isArray(src.denyKeywords) ? [...src.denyKeywords] : [...base.denyKeywords]
+  if (Array.isArray(src.denyKeywords)) {
+    // 仅迁移明显来自旧版预置的配置：保留用户自定义词，再整体替换旧预置词表
+    const legacyHits = denyList.filter((k) => LEGACY_DEFAULT_DENY_KEYWORDS.includes(k)).length
+    if (legacyHits >= 10) {
+      const custom = denyList.filter((k) => !LEGACY_DEFAULT_DENY_KEYWORDS.includes(k))
+      const merged = [...DEFAULT_DENY_KEYWORDS]
+      for (const k of custom) if (!merged.includes(k)) merged.push(k)
+      denyList = merged
+    }
+  }
+  cfg.denyKeywords = denyList
+  let allowList = (Array.isArray(src.allowRules) ? src.allowRules : base.allowRules)
     .filter((r) => isPlainObject(r) && !isLegacyAutoRule(r))
     .map((r) => ({ ...r }))
+  if (Array.isArray(src.allowRules) && allowList.some(isLegacyDefaultAllowRule)) {
+    allowList = allowList.filter((r) => !isLegacyDefaultAllowRule(r))
+    for (const r of DEFAULT_ALLOW_RULES) {
+      const rule = { ...r }
+      if (!allowList.some((x) => sameRule(x, rule))) allowList.push(rule)
+    }
+  }
+  cfg.allowRules = allowList
   cfg.denyRules = (Array.isArray(src.denyRules) ? src.denyRules : []).filter(isPlainObject).map((r) => ({ ...r }))
   cfg.hardCategories = Array.isArray(src.hardCategories) ? [...src.hardCategories] : base.hardCategories
   const rt = Number(src.riskyThreshold)
@@ -988,7 +1682,12 @@ function normalizeConfig(raw) {
     ? { provider: src.judgeModel.provider.trim(), model: src.judgeModel.model.trim() }
     : null
   cfg.judgeReasoningEffort = typeof src.judgeReasoningEffort === 'string' && src.judgeReasoningEffort.trim() ? src.judgeReasoningEffort.trim() : null
+  cfg.dangerFullAccessRequiresHuman = typeof src.dangerFullAccessRequiresHuman === 'boolean' ? src.dangerFullAccessRequiresHuman : base.dangerFullAccessRequiresHuman
+  cfg.turnGrantEnabled = typeof src.turnGrantEnabled === 'boolean' ? src.turnGrantEnabled : base.turnGrantEnabled
+  cfg.toolGuardEnabled = typeof src.toolGuardEnabled === 'boolean' ? src.toolGuardEnabled : base.toolGuardEnabled
+  cfg.engineEnabled = typeof src.engineEnabled === 'boolean' ? src.engineEnabled : base.engineEnabled
   cfg.learning = { ...base.learning, ...(isPlainObject(src.learning) ? src.learning : {}) }
+  cfg.learning.enabled = !(isPlainObject(src.learning) && src.learning.enabled === false)
   return cfg
 }
 
@@ -1091,10 +1790,51 @@ function reloadConfig() {
   }
 }
 
+const denyRegexCache = new Map()
+function compileDenyRegex(entry) {
+  if (denyRegexCache.has(entry)) return denyRegexCache.get(entry)
+  let re = null
+  try { re = new RegExp(String(entry).slice(3), 'i') } catch { re = null }
+  denyRegexCache.set(entry, re)
+  return re
+}
+
+/**
+ * 危险词匹配（导出的纯函数）：
+ * - `re:` 前缀按不区分大小写的正则表达式匹配（可用于带参数/上下文的命令）；
+ * - 普通词忽略大小写并合并连续空白；纯 ASCII 单词按词边界匹配（format 不再命中 information/formatting）；
+ * - 含空格/标点的短语与中文按归一化后的子串匹配。
+ */
+function matchesDenyKeyword(keyword, text) {
+  const raw = String(keyword == null ? '' : keyword).trim()
+  if (!raw) return false
+  const source = String(text == null ? '' : text)
+  if (/^re:/i.test(raw)) {
+    const re = compileDenyRegex(raw)
+    return re ? re.test(source) : false
+  }
+  const hay = source.toLowerCase().replace(/\s+/g, ' ')
+  const needle = raw.toLowerCase().replace(/\s+/g, ' ')
+  if (!needle) return false
+  const singleWord = /^[a-z0-9_-]+$/.test(needle)
+  const isWordChar = (ch) => /[a-z0-9_]/.test(ch)
+  let from = 0
+  while (from <= hay.length) {
+    const idx = hay.indexOf(needle, from)
+    if (idx < 0) return false
+    if (!singleWord) return true
+    const before = idx > 0 ? hay[idx - 1] : ''
+    const after = idx + needle.length < hay.length ? hay[idx + needle.length] : ''
+    if (!isWordChar(before) && !isWordChar(after)) return true
+    from = idx + 1
+  }
+  return false
+}
+
 function looksDeny(text) {
-  const lower = String(text || '').toLowerCase()
+  const source = String(text || '')
   const keywords = config.denyKeywords || DEFAULT_DENY_KEYWORDS
-  return keywords.some((keyword) => lower.includes(String(keyword).toLowerCase()))
+  return keywords.some((keyword) => matchesDenyKeyword(keyword, source))
 }
 
 // reason 格式：`escalate sandbox to <mode>: <justification>`
@@ -1125,6 +1865,24 @@ function matchRule(rules, toolName, mode, category, justification) {
   return null
 }
 
+/** 永久人工规则匹配：忽略模型风险类别（规则来自人工拒绝或手写，路由到人工永远从严） */
+function matchDenyRule(rules, toolName, mode, justification) {
+  const j = String(justification || '').toLowerCase()
+  let exactFp
+  let exactReady = false
+  for (const rule of (rules || [])) {
+    if (rule.tool && rule.tool !== toolName) continue
+    if (rule.mode && rule.mode !== mode) continue
+    if (rule.contains && !j.includes(String(rule.contains).toLowerCase())) continue
+    if (rule.exactHash) {
+      if (!exactReady) { exactFp = extractOperationFingerprint(justification); exactReady = true }
+      if (!exactFp || exactFp !== rule.exactHash) continue
+    }
+    return rule
+  }
+  return null
+}
+
 // 计数/学习 key：tool|mode|category（category 为 flash 判定的类别，neutral 走计数）
 function learnKey(toolName, mode, category) {
   return `${toolName}|${mode || 'none'}|${category || 'none'}`
@@ -1134,8 +1892,21 @@ export default {
   name: NAME,
   // DSH 0.4.0-alpha.2 起 timer 服务键迁移为 std:timer；旧键 'timer' 会导致插件不再激活。
   // ctx.timeout()/ctx.interval() 等混入 helper 仍在 ctx 上，但调用插件必须注入 std:timer。
-  inject: ['llm', 'approval', 'permissionPresets', 'agentDefaultModel', 'std:timer', 'webServer'],
+  inject: ['llm', 'approval', 'permissionPresets', 'agentDefaultModel', 'std:timer', 'webServer', 'tools'],
   apply(ctx) {
+    enginePluginEpoch += 1
+    for (const controller of Array.from(engineFetchControllers)) {
+      try { controller.abort(new Error('插件已重新加载')) } catch { /* ignore */ }
+    }
+    engineFetchControllers.clear()
+    engineRuntime.epoch += 1
+    engineRuntime.api = null
+    engineRuntime.version = null
+    engineRuntime.entry = ''
+    engineRuntime.loading = null
+    engineRuntime.lastError = ''
+    let offSessionEvent = null
+    let offApprovalRequest = null
     const llm = ctx.llm
     const permissionPresets = ctx.permissionPresets
     const agentDefaultModel = ctx.get('agentDefaultModel')
@@ -1150,6 +1921,32 @@ export default {
       }
       return getSetupState(catalog)
     }
+
+    // 工具调用前守卫：查看真实工具参数，在工具执行前按确定性规则拒绝。
+    // 使用 ctx.tools.guard（同步、单调、不可被后续策略改回放行）；未注入 tools 时降级为仅审批记录。
+    let offToolGuard = null
+    const toolsService = ctx.tools || (typeof ctx.get === 'function' ? ctx.get('tools') : undefined)
+    if (toolsService && typeof toolsService.guard === 'function') {
+      try {
+        offToolGuard = toolsService.guard((execution) => {
+          try {
+            return evaluateToolGuard(execution)
+          } catch (error) {
+            const name = String(execution && execution.name || '')
+            const guarded = GUARD_SHELL_TOOLS.has(name) || ['read', 'read_image', 'write', 'edit', 'apply_patch', 'glob', 'grep'].includes(name)
+            audit(`TOOLGUARD ERROR tool=${name || 'unknown'} | ${String((error && error.message) || error).replace(/\s+/g, ' ').slice(0, 200)}`)
+            console.error(`[${NAME}] 工具调用前守卫执行异常`, error)
+            return guarded ? '工具调用前守卫内部错误，已按失败关闭策略拒绝本次调用。请查看审计日志或临时关闭「工具调用前守卫」开关。' : undefined
+          }
+        })
+        console.log(`[${NAME}] 工具调用前守卫已注册：pwsh/bash 实际命令 + 文件工具路径（敏感凭据与受保护配置）`)
+      } catch (error) {
+        console.error(`[${NAME}] 注册工具调用前守卫失败`, error)
+      }
+    } else {
+      console.warn(`[${NAME}] tools.guard 不可用，工具调用前守卫未启用`)
+    }
+    if (config.engineEnabled === true) kickEngineLoad()
 
     /** 规范化模型公布的推理档位元数据；没有公布则返回 null */
     const normalizeReasoningInfo = (r) => {
@@ -1363,7 +2160,9 @@ export default {
     const turnGrants = new Map()
     const pendingHumans = new Map()
     const GRANT_ARM_TIMEOUT_MS = 15000
+    const turnGrantAllowed = () => config.turnGrantEnabled !== false
     const grantNow = (sessionId) => {
+      if (!turnGrantAllowed()) return false
       const g = turnGrants.get(sessionId)
       return Boolean(g && g.state === 'active')
     }
@@ -1376,6 +2175,11 @@ export default {
     const activateArmingGrant = (sessionId) => {
       const g = turnGrants.get(sessionId)
       if (!g || g.state !== 'arming') return false
+      if (!turnGrantAllowed()) {
+        turnGrants.delete(sessionId)
+        audit(`GRANT   session=${sessionId} 未启用（设置已关闭本轮全批准）`)
+        return false
+      }
       if (Date.now() - g.createdAt > GRANT_ARM_TIMEOUT_MS) {
         turnGrants.delete(sessionId)
         audit(`GRANT   session=${sessionId} 启用超时失效`)
@@ -1394,7 +2198,7 @@ export default {
         audit(`GRANT   session=${sessionId} 未启用（${why}）`)
       }
     }
-    ctx.on('session/event', (session, event) => {
+    offSessionEvent = ctx.on('session/event', (session, event) => {
       try {
         if (!session || !event || event.type !== 'turn/end') return
         const sid = typeof session.id === 'string' ? session.id : ''
@@ -1441,6 +2245,7 @@ export default {
     // ---- 规则管理 API（设置页：查看/修改放行与阻塞规则 + 一键初始化） ----
     let offRulesRoute = null
     let offSetupRoute = null
+    let offEngineRoute = null
     try {
       if (ctx.webServer && typeof ctx.webServer.register === 'function') {
         offRulesRoute = ctx.webServer.register({
@@ -1471,6 +2276,15 @@ export default {
                   return send(result.ok ? 200 : 400, result)
                 }
                 const result = applyRuleOp(op, kind, body.value)
+                if (result.ok && kind === 'turnGrantEnabled' && body.value === false) {
+                  for (const sid of Array.from(turnGrants.keys())) {
+                    turnGrants.delete(sid)
+                    audit(`GRANT   session=${sid} 未启用（设置已关闭本轮全批准）`)
+                  }
+                }
+                if (result.ok && kind === 'engineEnabled' && body.value === true) {
+                  kickEngineLoad()
+                }
                 return send(result.ok ? 200 : 400, result)
               }
               return send(405, { ok: false, error: 'method not allowed' })
@@ -1503,7 +2317,96 @@ export default {
             }
           },
         })
-        console.log(`[${NAME}] 规则/初始化 API 已注册：/api/auto-approve/rules, /setup`)
+        offEngineRoute = ctx.webServer.register({
+          kind: 'exact',
+          path: '/api/auto-approve/engine',
+          handler: async (req, res) => {
+            const send = (code, obj) => {
+              res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-cache' })
+              res.end(JSON.stringify(obj))
+            }
+            try {
+              if (req.method === 'GET' || req.method === 'HEAD') {
+                reloadConfig()
+                if (config.engineEnabled === true) {
+                  const manifest = readEngineManifest()
+                  if (manifest && !engineRuntime.api && !engineRuntime.loading) await kickEngineLoad()
+                }
+                return send(200, { ok: true, ...engineStatus() })
+              }
+              if (req.method !== 'POST') return send(405, { ok: false, error: 'method not allowed' })
+              if (!isTrustedMutationRequest(req)) return send(403, { ok: false, error: 'forbidden origin' })
+              const body = await readBody(req)
+              const action = String(body.action || '')
+              if (action !== 'download' && action !== 'update' && action !== 'uninstall') return send(400, { ok: false, error: 'action 必须是 download、update 或 uninstall' })
+              reloadConfig()
+              try {
+                if (action === 'uninstall') {
+                  const current = readEngineManifest()
+                  const previousVersion = current ? current.version : null
+                  const disabled = applyRuleOp('set', 'engineEnabled', false)
+                  if (!disabled.ok) return send(500, { ...engineStatus(), ok: false, error: disabled.error || '关闭引擎开关失败' })
+                  engineRuntime.epoch += 1
+                  engineRuntime.api = null
+                  engineRuntime.version = null
+                  engineRuntime.entry = ''
+                  engineRuntime.loading = null
+                  engineRuntime.lastError = ''
+                  try {
+                    rmSync(engineRootDir(), { recursive: true, force: true })
+                  } catch (error) {
+                    return send(500, { ...engineStatus(), ok: false, error: `引擎已关闭但文件卸载失败：${String((error && error.message) || error)}` })
+                  }
+                  audit(`ENGINE  已卸载 ${ENGINE_PACKAGE}${previousVersion ? '@' + previousVersion : ''}，并自动关闭引擎开关`)
+                  return send(200, { ...engineStatus(), ok: true, action, changed: Boolean(current), previousVersion })
+                }
+                if (action === 'download') {
+                  const current = readEngineManifest()
+                  if (current) {
+                    const wasEnabled = config.engineEnabled === true
+                    if (!wasEnabled) {
+                      const enabled = applyRuleOp('set', 'engineEnabled', true)
+                      if (!enabled.ok) throw new Error(enabled.error || '启用引擎开关失败')
+                      reloadConfig()
+                    }
+                    await kickEngineLoad()
+                    if (!engineRuntime.api && engineRuntime.lastError) {
+                      return send(500, { ...engineStatus(), ok: false, error: `引擎加载失败：${engineRuntime.lastError}` })
+                    }
+                    return send(200, {
+                      ...engineStatus(),
+                      ok: true, action, changed: false, version: current.version, previousVersion: current.version,
+                      alreadyInstalled: true, alreadyEnabled: wasEnabled,
+                    })
+                  }
+                }
+                const result = await installEngineFromRegistry(action)
+                if (result.changed || action === 'download') {
+                  audit(`ENGINE  ${result.changed ? (action === 'download' ? '已下载' : '已更新') : '已是最新'} ${ENGINE_PACKAGE}@${result.version}${result.previousVersion ? '（之前 ' + result.previousVersion + '）' : ''}`)
+                }
+                if (action === 'download') {
+                  const enabled = applyRuleOp('set', 'engineEnabled', true)
+                  if (!enabled.ok) throw new Error(enabled.error || '启用引擎开关失败')
+                }
+                reloadConfig()
+                if (config.engineEnabled === true || engineRuntime.api) {
+                  await kickEngineLoad(result.changed || action === 'download')
+                }
+                if (config.engineEnabled === true && !engineRuntime.api && engineRuntime.lastError) {
+                  return send(500, { ...engineStatus(), ok: false, error: `引擎已下载但加载失败：${engineRuntime.lastError}` })
+                }
+                return send(200, { ...engineStatus(), ok: true, action, changed: result.changed, version: result.version, previousVersion: result.previousVersion })
+              } catch (error) {
+                audit(`ENGINE ERROR ${action} | ${String((error && error.message) || error).replace(/\s+/g, ' ').slice(0, 200)}`)
+                const verb = action === 'download' ? '下载' : (action === 'update' ? '更新' : '卸载')
+                return send(502, { ...engineStatus(), ok: false, error: `引擎${verb}失败：${String((error && error.message) || error)}` })
+              }
+            } catch (e) {
+              send(400, { ok: false, error: String((e && e.message) || e) })
+            }
+          },
+        })
+        console.log(`[${NAME}] 规则/初始化 API 已注册：/api/auto-approve/rules, /setup, /engine`)
       } else {
         console.warn(`[${NAME}] webServer 不可用，规则/初始化 API 未注册`)
       }
@@ -1733,6 +2636,8 @@ export default {
           path: '/api/auto-approve/turn-grant',
           handler: async (req, res) => {
             try {
+              reloadConfig()
+              const enabled = config.turnGrantEnabled !== false
               if (req.method === 'GET' || req.method === 'HEAD') {
                 const url = new URL(req.url, 'http://localhost')
                 const sessionId = url.searchParams.get('sessionId') || ''
@@ -1740,8 +2645,9 @@ export default {
                 return send(res, 200, {
                   ok: true,
                   sessionId,
-                  active: Boolean(g && g.state === 'active'),
-                  state: g ? g.state : 'none',
+                  enabled,
+                  active: enabled && Boolean(g && g.state === 'active'),
+                  state: enabled && g ? g.state : 'none',
                   managed: Boolean(sessionId) && (pendingHumans.get(sessionId) || 0) > 0,
                   pending: sessionId ? (pendingHumans.get(sessionId) || 0) : 0,
                   activatedAt: g && g.activatedAt ? g.activatedAt : null,
@@ -1765,6 +2671,7 @@ export default {
                   return send(res, 200, { ok: true, sessionId, active: false, state: 'none' })
                 }
                 if (action !== 'activate') return send(res, 400, { ok: false, error: '未知 action' })
+                if (!enabled) return send(res, 409, { ok: false, error: '「本轮对话全部批准」已在设置中关闭' })
                 if ((pendingHumans.get(sessionId) || 0) <= 0) {
                   return send(res, 409, { ok: false, error: '当前没有由自动审批插件等待中的人工审批请求，无法启用本轮全批准' })
                 }
@@ -1787,9 +2694,24 @@ export default {
       console.error(`[${NAME}] 注册 diff/快照 API 失败`, error)
     }
     ctx.effect(() => () => {
+      enginePluginEpoch += 1
+      for (const controller of Array.from(engineFetchControllers)) {
+        try { controller.abort(new Error('插件已禁用或卸载')) } catch { /* ignore */ }
+      }
+      engineFetchControllers.clear()
+      engineRuntime.epoch += 1
+      engineRuntime.api = null
+      engineRuntime.version = null
+      engineRuntime.entry = ''
+      engineRuntime.loading = null
+      engineRuntime.lastError = ''
+      if (typeof offToolGuard === 'function') { try { offToolGuard() } catch (e) {} }
+      if (typeof offApprovalRequest === 'function') { try { offApprovalRequest() } catch (e) {} }
+      if (typeof offSessionEvent === 'function') { try { offSessionEvent() } catch (e) {} }
       if (offEventsRoute) { try { offEventsRoute() } catch (e) {} }
       if (offRulesRoute) { try { offRulesRoute() } catch (e) {} }
       if (offSetupRoute) { try { offSetupRoute() } catch (e) {} }
+      if (offEngineRoute) { try { offEngineRoute() } catch (e) {} }
       if (offDiffRoute) { try { offDiffRoute() } catch (e) {} }
       if (offRevertRoute) { try { offRevertRoute() } catch (e) {} }
       if (offSnapStatsRoute) { try { offSnapStatsRoute() } catch (e) {} }
@@ -1988,7 +2910,7 @@ export default {
       return fp
     }
 
-    ctx.on('approval/request', async (req, next) => {
+    offApprovalRequest = ctx.on('approval/request', async (req, next) => {
       let forwarded = false
       let forwardedOutcome
       // next()（下游人工审批）最多调用一次：下游若抛错，外层 catch 不会再次弹审批
@@ -2143,7 +3065,21 @@ export default {
           return await forwardToHuman(sessionId, toolName, mode, reason, justification, '', 'deny')
         }
 
-        // 2. 白名单层：命中规则 → 直接放行（确定性，不过 flash）
+        // 2. 永久人工规则层：人工拒绝升级/手写 denyRules → 直接转人工。
+        //    放在白名单与 Flash 之前，且不依赖模型输出的 category，确保“永不自动放行”成立。
+        const denyMatched = matchDenyRule(config.denyRules, toolName, mode, justification)
+        if (denyMatched) {
+          audit(`DENYRULE ${toolName} mode=${mode || 'none'} → 人工（永久人工规则命中） | ${reason.slice(0, 120)}`)
+          return await forwardToHuman(sessionId, toolName, mode, reason, justification, '', 'deny-rule')
+        }
+
+        // 3. 高危模式强制人工策略（设置页开关；用户显式选择的本轮全批准在第 0 步优先）
+        if (config.dangerFullAccessRequiresHuman !== false && mode === 'danger-full-access') {
+          audit(`POLICY  ${toolName} mode=danger-full-access → 人工（danger-full-access 必须人工） | ${reason.slice(0, 120)}`)
+          return await forwardToHuman(sessionId, toolName, mode, reason, justification, '', 'danger-full-access-policy')
+        }
+
+        // 4. 白名单层：命中规则 → 直接放行（确定性，不过 flash）
         const matchedRule = matchRule(config.allowRules, toolName, mode, null, justification)
         if (matchedRule) {
           audit(`ALLOW   ${toolName} mode=${mode || 'none'} (rule: ${matchedRule.description || 'matched'})`)
@@ -2151,7 +3087,7 @@ export default {
           return 'allowed-once'
         }
 
-        // 3. flash 判定
+        // 5. flash 判定
         const { verdict, category, timedOut, failed } = await judgeWithFlash(toolName, mode, justification)
         if (isAborted()) return await nextOnce()
 
@@ -2163,32 +3099,26 @@ export default {
 
         const cat = category || 'neutral'
 
-        // 4a. flash 完全失败（超时×2/异常×2）→ 转人工（fail-safe：无法判断绝不自动放行）
+        // 5a. flash 完全失败（超时×2/异常×2）→ 转人工（fail-safe：无法判断绝不自动放行）
         if (failed) {
           audit(`FAILED  ${toolName} mode=${mode || 'none'} → 人工 | ${reason.slice(0, 120)}`)
           return await forwardToHuman(sessionId, toolName, mode, reason, justification, cat, 'flash-failed')
         }
 
-        // 4b. 硬风险类别（deletion/credential/remote/system/bulk）→ 直接转人工（必须人工确认，不计数不学习）
+        // 5b. 硬风险类别（deletion/credential/remote/system/bulk）→ 直接转人工（必须人工确认，不计数不学习）
         const hard = config.hardCategories || DEFAULT_HARD_CATEGORIES
         if (hard.includes(cat)) {
           audit(`HARD    ${toolName} mode=${mode || 'none'} category=${cat} → 人工 | ${reason.slice(0, 120)}`)
           return await forwardToHuman(sessionId, toolName, mode, reason, justification, cat, 'hard-category')
         }
 
-        // 4c. 协议外类别（模型输出未知类别）→ 判定不可靠，fail-safe 转人工
+        // 5c. 协议外类别（模型输出未知类别）→ 判定不可靠，fail-safe 转人工
         if (cat !== 'neutral') {
           audit(`UNKNOWN ${toolName} mode=${mode || 'none'} category=${cat} → 人工 | ${reason.slice(0, 120)}`)
           return await forwardToHuman(sessionId, toolName, mode, reason, justification, cat, 'unknown-category')
         }
 
-        // 4d. denyRules 命中（此前用户裁决拒绝过的 key）→ 直接转人工（拒绝优先于沉淀）
-        if (matchRule(config.denyRules, toolName, mode, cat, justification)) {
-          audit(`DENYRULE ${toolName} mode=${mode || 'none'} category=${cat} → 人工 | ${reason.slice(0, 120)}`)
-          return await forwardToHuman(sessionId, toolName, mode, reason, justification, cat, 'deny-rule')
-        }
-
-        // 4e. 沉淀规则（带 category 的学习规则，用户批准过）→ 直接放行，不再计数
+        // 5d. 沉淀规则（带 category 的学习规则，用户批准过）→ 直接放行，不再计数
         const key = learnKey(toolName, mode, cat)
         const learnedRule = matchRule(config.allowRules, toolName, mode, cat, justification)
         if (learnedRule) {
@@ -2199,12 +3129,15 @@ export default {
           return 'allowed-once'
         }
 
-        // 4f. 中立类别（neutral）：人工确认学习制——同一 key 被确认满 N 次后，仅当理由哈希与确认样本完全一致、
+        // 5e. 中立类别（neutral）：人工确认学习制——同一 key 被确认满 N 次后，仅当理由哈希与确认样本完全一致、
         //     或 flash 判为同类操作时才自动放行并沉淀精确规则；否则仍转人工。
+        //     学习关闭时不进入阈值/同类放行分支（即使磁盘上残留旧计数与样本）；
+        //     danger-full-access 永不通过该学习机制自动放行。
         const threshold = config.riskyThreshold || 3
         const confirmed = learning.stats[key] || 0
+        const canLearn = learning.enabled && mode !== 'danger-full-access'
 
-        if (confirmed >= threshold) {
+        if (canLearn && confirmed >= threshold) {
           const fingerprint = extractOperationFingerprint(justification)
           const samples = learning.history[key] || []
           const fpHit = Boolean(fingerprint) && samples.some((s) => s.fp === fingerprint)
@@ -2226,7 +3159,7 @@ export default {
             if (isAborted()) return await nextOnce()
             if (sim.verdict === 'same') {
               // 判同类 → 本次自动放行；有精确哈希则沉淀“同一理由”规则（旧样本或空理由不沉淀）
-              if (learning.enabled && fingerprint) {
+              if (fingerprint) {
                 addLearnedRule(key, toolName, mode, cat, fingerprint, 'flash 同类验证')
                 delete learning.stats[key]
                 delete learning.history[key]
@@ -2250,7 +3183,7 @@ export default {
           const activatedGrant = askResult.activatedGrant
           audit(`OUTCOME ${key} outcome=${outcome} | ${reason.slice(0, 80)}`)
           if (outcome === 'allowed-once') {
-            if (learning.enabled) {
+            if (canLearn) {
               // 批准 → 记录本次操作样本（背景+理由哈希）；计数保持阈值位
               recordSample(key, justification)
               persistLearning()
@@ -2278,7 +3211,7 @@ export default {
         audit(`OUTCOME ${key} outcome=${outcome} | ${reason.slice(0, 80)}`)
 
         if (outcome === 'allowed-once') {
-          if (learning.enabled) {
+          if (canLearn) {
             // 批准 → 确认计数 +1，并记录本次操作样本（未达阈值，下次同类仍人工确认）
             learning.stats[key] = confirmed + 1
             recordSample(key, justification)
@@ -2313,9 +3246,9 @@ export default {
       }
     }, { prepend: true })
 
-    console.log(`[${NAME}] v3 已挂载：DENY→白名单→flash(SAFE/硬类别/中立计数${config.riskyThreshold})→denyRules→裁决学习（配置: ${ALLOWLIST_PATH}）`)
+    console.log(`[${NAME}] v3 已挂载：DENY→永久人工→高危强制人工(可选)→白名单→flash(SAFE/硬类别/中立计数${config.riskyThreshold})→裁决学习（配置: ${ALLOWLIST_PATH}）`)
   },
 }
 
 // 纯函数导出：供隔离回归测试直接验证解析、路径提取与规则匹配（不参与插件运行时契约）
-export { extractFiles, extractPathCandidates, extractOperationFingerprint, matchRule, normalizeConfig, validateAllowlistShape, diffLines, removeLegacyAutoApproveBlock, getSetupState, cleanupLegacyProfilePreset }
+export { extractFiles, extractPathCandidates, extractOperationFingerprint, matchRule, normalizeConfig, validateAllowlistShape, diffLines, removeLegacyAutoApproveBlock, getSetupState, cleanupLegacyProfilePreset, matchesDenyKeyword, classifyProtectedPath, extractApplyPatchTargets, evaluateToolGuard }

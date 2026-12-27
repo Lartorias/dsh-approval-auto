@@ -6,9 +6,51 @@
 
 > 版本记录按发布时间从新到旧排列（最新在上）。
 
-## 未发布（main）
+## 1.0.4：规则加固、工具调用前守卫、可选解析引擎与干净退出（大更新）
 
-- 增加 DSH 版本支持声明：README 新增「支持的 DSH 版本」，`package.json` 新增 `engines.dsh: ^0.4.0-alpha.2`，并在回归测试中校验。
+> 本版本将 1.0.3 之后的全部改动合并为一次发布：规则与学习防护、安全策略开关、真实参数工具守卫、可选的 `cc-safety-net` 解析引擎管理，以及禁用/卸载时的完整清理。
+
+### 规则、审批策略与安全开关
+
+- **永久人工规则不再被 Flash 的 `SAFE` 绕过**：`denyRules` 在危险词之后、白名单与 Flash 之前检查，匹配不依赖模型输出的风险类别；人工拒绝后自动升级的规则与手写规则命中后直接转人工（用户显式选择的本轮全批准除外）。
+- **默认白名单收窄**：`allowRules` 预置只放行文件编辑类工具（`apply_patch`、`edit`、`write`）的 `workspace-write`，不再按纯 `mode=workspace-write` 放行任意工具；旧版默认宽规则在载入时自动替换，用户自定义规则保留。
+- **危险词匹配重构**：普通词忽略大小写并合并连续空白，纯 ASCII 单词按词边界匹配（`format` 不再误伤 `information` / `formatter`）；含空格或标点的短语与中文按归一化子串匹配；支持以 `re:` 开头的正则危险词并在添加时校验可编译。预置词表收窄易误报项，补充 PowerShell / cmd、`git push -f` / `git clean -f` 变体、数据库/容器/远程发布与凭据相关模式；旧版预置词表载入时自动迁移，自定义词保留。
+- **新增 `dangerFullAccessRequiresHuman` 开关（默认开启）**：目标模式为 `danger-full-access` 的请求在危险词与永久人工规则之后、白名单/Flash/学习之前一律转人工，不调用模型，也不进入学习放行；可在设置页「安全策略与功能开关」或 `POST /api/auto-approve/rules {op:"set", kind:"dangerFullAccessRequiresHuman", value:boolean}` 即时切换。
+- **新增 `turnGrantEnabled` 开关（默认开启）**：控制「本轮对话全部批准」。关闭后审批卡不再提供第三选项，激活或待启用的授权立即清除，新授权请求返回 `409`；当前审批仍可按「拒绝 / 允许一次」结算。`GET /api/auto-approve/turn-grant` 返回 `enabled` 状态。
+- **学习机制防护**：`learning.enabled=false` 时不再进入阈值/同类放行分支（即使磁盘残留确认计数与样本）；`danger-full-access` 不计数、不记录样本，也不通过精确哈希或同类验证自动放行；新增「启用学习与同类自动放行」开关（`kind:"learningEnabled"`）。
+- **设置页与开关保存反馈**：新增「安全策略与功能开关」卡片（`dangerFullAccessRequiresHuman`、`turnGrantEnabled`、`learningEnabled`、`toolGuardEnabled`），规则卡片按新管道顺序排列；开关卡片内用 `role="status"` 显示最近一次保存结果，并补充 `toolGuardEnabled` 等字段的类型校验，旧 Host 与刷新后的 Client 不同步时不再静默回弹。
+
+### 工具调用前守卫（真实参数）
+
+- **`tools.guard` 同步拒绝守卫**：Host 注入 `tools`，在工具执行前用同步、单调拒绝的守卫检查真实参数，不依赖 `auto-approve` 预设或模型理由；`toolGuardEnabled` 默认开启并支持热更新，关闭后只保留审批瀑布逻辑。
+- **内置 Shell 命令分析（零第三方依赖）**：`pwsh` / `bash` 的实际 `command` 与解析后的 `workdir` 由插件内置规则分析，不依赖外部安全库、CLI 或插件。阻止 `git reset --hard`、`git clean -f`、`git push --force/-f`、`curl … | bash`、`Remove-Item -Recurse -Force`、Windows `rd /s` / `del /f`、`format` / `mkfs` / `wipefs` / `diskpart` / `clear-disk` / `bcdedit`、`dd of=`、关机重启、`reg delete` / `vssadmin delete` / `cipher /w`、数据库/基础设施/发布销毁命令及 `rm -rf` 根/家目录，并把原因返回给 Agent。
+- **`rm` 目标与敏感路径校验**：顶层 `rm` 的递归强制删除会解析目标，只允许明确位于工作目录内且不是当前目录本身、`.git` 或敏感凭据路径的目标；命令中提及 `.ssh`、`.aws`、`.gnupg`、`.kube`、`.env`（示例文件除外）、`.npmrc`、`.git-credentials`、`.netrc`、私钥文件名、`.docker/config.json`、`.config/gh/hosts.yml`、`.config/gcloud` 一律拒绝；`git status`、`npm test` 等常规命令放行。
+- **文件工具路径保护**：`read` / `read_image` / `write` / `edit` / `apply_patch` / `glob` / `grep` 按目标路径检查（`apply_patch` 解析 `*** Add/Update/Delete File:` 与 `*** Move to:`），阻止访问 `.env` / `.env.*`（`.env.example`、`.env.sample`、`.env.template` 除外）、`.ssh`、`.aws`、`.gnupg`、`.kube`、`.npmrc`、`.git-credentials`、`.netrc`、`id_rsa` 等私钥文件名、`.docker/config.json`、`.config/gh/hosts.yml`、`.config/gcloud`。
+- **插件配置保护与失败关闭**：禁止通过工具或 shell 修改 `~/.dsh/auto-approve` 配置目录（文件工具写入拒绝、读取允许；shell 命令涉及该目录直接拒绝）；已知受守卫工具的参数缺失/无法解析、`workdir` 无法解析或分析器抛错时按失败关闭拒绝，守卫自身异常只对受守卫工具拒绝并写入审计日志。
+- **边界**：工具守卫不是沙箱，只覆盖上述工具与内置 shell 文本/顶层 token 规则（变量展开、命令替换、编码混淆、嵌套解释器动态命令可能绕过，`bash -c` 内静态危险子串多数仍会被拦截）；不检查 `cua_run_code`、MCP 工具、未列出的自定义工具或其它执行通道，`glob` / `grep` 只检查 `path` 参数，路径检查基于规范化字符串、不跟随符号链接真实目标、不检查文件内容。
+
+### 可选解析引擎（cc-safety-net）
+
+- **按需管理，不随包安装**：设置页新增「高级命令解析引擎（可选）」卡片，包含 `engineEnabled` 开关（默认关闭）与「下载引擎」「更新引擎」「卸载引擎」按钮，显示安装版本、开关与加载状态；插件本体保持零第三方依赖，不下载引擎时可完全离线使用内置规则。
+- **下载、校验与更新**：新增 `GET/POST /api/auto-approve/engine`（`action: "download" | "update" | "uninstall"`）。`download` 从 `https://registry.npmjs.org/cc-safety-net/latest` 读取最新版本，下载 npm registry 的 tarball，校验 `shasum`（sha1）与 `integrity`（sha512），解压到 `~/.dsh/auto-approve/engines/cc-safety-net/versions/<版本>/`，写入清单并自动启用；`update` 仅在 registry 有更新版本时替换并热重载；插件不会在后台自动联网下载或更新。
+- **tar 解压安全**：内置最小 ustar/gzip 解析器只接受 `package/` 下的普通文件与目录，拒绝绝对路径、`..` 穿越、符号链接/硬链接与越界目标，并限制 tarball 20MB、解压后 80MB、文件数 1000；校验或解压失败不会覆盖已有可用引擎，更不会留下半成品。
+- **叠加守卫**：`engineEnabled` 开启且引擎加载成功后，`pwsh` / `bash` 同时经过内置规则与 `cc-safety-net` 的 `checkCommand`，任一拒绝即阻止并返回规则原因；关闭开关或未安装时只用内置规则；启用且已安装但加载失败时 shell 调用按失败关闭拒绝。文件路径守卫始终由插件自身提供。
+- **卸载引擎**：点击「卸载引擎」在引擎卡片内显示确认说明（将删除本地文件并自动关闭开关，内置规则仍生效）；确认后先持久化 `engineEnabled=false`、清理运行时状态并使旧加载失效，再删除 `~/.dsh/auto-approve/engines/cc-safety-net` 与清单；卸载幂等，内置守卫继续生效。
+- **就近提示与并发修复**：已启用时点「下载引擎」不重复下载，已安装但关闭时直接启用已有版本，已是最新版时点「更新引擎」不重复下载；这些提示与所有引擎操作结果只显示在引擎卡片内（6 秒后自动消失）。引擎加载 Promise 使用 epoch 与身份校验，避免快速重载/卸载时旧任务覆盖新状态或误清 `loading`。
+
+### 干净退出与旧版 profile 清理
+
+- **bundle 层预设**：`auto-approve` 预设由包内 `cordis.patch.yml` 在启动组合时提供（`sandbox: workspace-write`、`approval: ask`，显示名「自动审批（Flash）」）；插件运行时不改写 profile，禁用或卸载时该层随 bundle 一起移除，权限选择器回到原生预设。
+- **Host 显式释放运行时注册**：禁用/卸载时调用保存的 disposer 释放 `tools.guard`、`approval/request` 与 `session/event` 监听及全部 10 条 HTTP API 路由，清空本轮授权（turn-grants）与待人工计数（pendingHumans）、清空引擎运行时并递增引擎 epoch；bundle 卸载同时移除客户端注册与样式。
+- **中止在途引擎下载**：引擎元数据与 tarball 请求使用可中止的 `AbortController` 跟踪；禁用/卸载/重载时中止全部在途请求并递增生命周期 epoch，在解压、替换、写 manifest 前再次校验 epoch，失败时清理临时目录，避免禁用后继续落盘或留下半成品。
+- **Client 清理**：设置页反馈与引擎反馈定时器在组件卸载时清理并避免重复计时；样式元素、`grant-changed` 监听器、轮询 interval 与定时器的清理逻辑保留并纳入测试断言。
+- **旧版 profile 残留清理**：旧版本写入 profile 的 `auto-approve` 预设会在插件退出时清理：若整个 `permission` 条目就是旧版默认模板（`read-only` / `workspace-write` / `danger-full-access`，可带 `defaultPreset`），**整条移除**，让 DSH 基础默认与当前 bundle patch 正常接管；若条目含自定义预设，只移除旧 `auto-approve` 块，并把指向它的 `defaultPreset` 回退为同一条目中已配置的 `workspace-write`（没有则删除该字段），不会留下 `unknown preset`。清理识别单/双引号包名与 CRLF，用户自定义过的预设不动，清理前把原 profile 备份到 `~/.dsh/auto-approve/profile-cordis.patch.before-cleanup.yml`。
+- **保留的用户数据**：`~/.dsh/auto-approve/` 下的配置、学习状态、审计、审批事件、快照与已下载引擎属于保留的用户数据，不随禁用/卸载自动删除；引擎文件可用设置页「卸载引擎」或手动删除目录清理。
+
+### 测试与版本
+
+- 新增/扩展测试：`rules-policy`（规则优先级、词边界/正则危险词、旧默认迁移、学习与开关策略）、`tool-guard`（真实命令分析、敏感路径、配置保护、失败关闭与热更新）、`engine-manager`（模拟 registry 下载/更新/卸载、校验失败与 tar 路径穿越、已启用/最新版/卸载确认提示、叠加拒绝与退出中止下载）、`clean-exit` 与 `clean-exit-runtime`（bundle 层预设、Host 监听/路由/守卫释放、Client 清理、旧 profile 残留清理与备份）；`npm test` 共十二组全部通过，删除 `node_modules` 后仍可运行。
+- `package.json` 声明 `engines.dsh: ^0.4.0-alpha.2`，已在 DSH `0.4.0-alpha.2` 与 `0.4.0-rc.1` 上实测；1.0.4 为合并后的单一正式版本，对应标签 `v1.0.4`。
 
 ## 1.0.3：适配 DSH 0.4.0-alpha.2 并记录其它权限预设下的审批
 

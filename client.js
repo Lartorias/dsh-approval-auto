@@ -91,6 +91,10 @@ window.__ModuleLoader__.load({
 .ag-set-item{border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1);border-radius:8px;align-items:center;gap:8px;padding:6px 10px;min-width:0;display:flex}
 .ag-set-item-label{flex:1 1 auto;min-width:0;color:var(--dsw-alias-label-primary);font-size:12px;line-height:18px;font-family:var(--ds-font-family-code);word-break:break-all}
 .ag-set-item-meta{flex:none;color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:16px;white-space:nowrap}
+.ag-set-check{flex:none;width:16px;height:16px;margin:2px 0 0;accent-color:var(--dsw-alias-button-primary-fill)}
+.ag-set-switch{flex:1 1 260px;min-width:0;display:flex;align-items:flex-start;gap:8px;color:var(--dsw-alias-label-primary);font-size:13px;line-height:20px;cursor:pointer}
+.ag-set-switch-text{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:2px}
+.ag-set-switch-sub{color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px}
 .ag-set-item-del{flex:none;width:24px;height:24px;color:var(--dsw-alias-label-tertiary);cursor:pointer;background:transparent;border:none;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;font-size:12px;padding:0}
 .ag-set-item-del:hover{background:var(--dsw-alias-interactive-bg-hover-danger);color:var(--dsw-alias-state-error-primary)}
 .ag-set-empty{color:var(--dsw-alias-label-caption);margin:0;font-size:13px;line-height:20px;padding:4px 2px}
@@ -180,6 +184,7 @@ window.__ModuleLoader__.load({
       if (p === 'hard-category') return '人工拒绝（硬风险类别，本就永久人工）'
       if (p === 'unknown-category') return '人工拒绝（协议外类别，不升级）'
       if (p === 'deny-rule') return '人工拒绝（永久人工规则命中）'
+      if (p === 'danger-full-access-policy') return '人工拒绝（danger-full-access 必须人工）'
       if (p === 'neutral-reject' || (ev && ev.category === 'neutral')) return '人工拒绝 · 已升级永久人工'
       // 兜底：旧事件无 path——按 category 兼容
       if (ev && HARD_CATEGORIES.has(ev.category)) return '人工拒绝（硬风险类别，本就永久人工）'
@@ -427,8 +432,8 @@ window.__ModuleLoader__.load({
         if (!sessionId) return
         fetchTurnGrant(sessionId).then(function (data) {
           if (!ok) return
-          // 只有本插件的 auto-approve 预设正在等待人工审批时才提供第三选项；其它审批仍只有允许一次/拒绝
-          setCanTurnGrant(Boolean(data && data.managed && data.state !== 'active'))
+          // 只有本插件等待人工审批、且设置中开启「本轮对话全部批准」时才提供第三选项
+          setCanTurnGrant(Boolean(data && data.enabled !== false && data.managed && data.state !== 'active'))
         }).catch(function () {})
         return function () { ok = false }
       }, [sessionId])
@@ -823,6 +828,10 @@ window.__ModuleLoader__.load({
       if (d === '用户自定义') return 'user'
       return 'default'
     }
+    function ruleSig(rule) {
+      const r = rule || {}
+      return JSON.stringify([r.tool || '', r.mode || '', r.category || '', r.contains || '', r.exactHash || '', r.description || ''])
+    }
     function modelKey(provider, model) {
       return JSON.stringify([String(provider || ''), String(model || '')])
     }
@@ -840,6 +849,12 @@ window.__ModuleLoader__.load({
       const [modelChoice, setModelChoice] = React.useState('__default__')
       const [effortChoice, setEffortChoice] = React.useState('__default__')
       const [modelError, setModelError] = React.useState(null)
+      const [engineStatus, setEngineStatus] = React.useState(null)
+      const [engineBusy, setEngineBusy] = React.useState(false)
+      const [engineFeedback, setEngineFeedback] = React.useState(null)
+      const [confirmUninstall, setConfirmUninstall] = React.useState(false)
+      const engineFeedbackTimerRef = React.useRef(null)
+      const feedbackTimerRef = React.useRef(null)
 
       const load = function () {
         fetch('/api/auto-approve/rules', { headers: { 'cache-control': 'no-cache' } })
@@ -873,12 +888,27 @@ window.__ModuleLoader__.load({
             setModelError(String((e && e.message) || e))
             setModelCatalog({ providers: [], defaultModel: null })
           })
+        fetch('/api/auto-approve/engine', { headers: { 'cache-control': 'no-cache' } })
+          .then(function (r) { return r.json() })
+          .then(function (data) {
+            if (data && data.ok !== false) setEngineStatus(data)
+            else setEngineStatus({ error: (data && data.error) || '引擎状态读取失败' })
+          }).catch(function (e) {
+            setEngineStatus({ error: String((e && e.message) || e) })
+          })
       }
-      React.useEffect(function () { load() }, [])
+      React.useEffect(function () {
+        load()
+        return function () {
+          if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current)
+          if (engineFeedbackTimerRef.current) clearTimeout(engineFeedbackTimerRef.current)
+        }
+      }, [])
 
       const showFeedback = function (msg, ok) {
+        if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current)
         setFeedback({ msg: String(msg), ok: ok !== false })
-        setTimeout(function () { setFeedback(null) }, 4000)
+        feedbackTimerRef.current = setTimeout(function () { setFeedback(null) }, 4000)
       }
 
       const api = function (body) {
@@ -913,6 +943,61 @@ window.__ModuleLoader__.load({
           .finally(function () { setBusy(false) })
       }
 
+      const showEngineFeedback = function (msg, ok) {
+        if (engineFeedbackTimerRef.current) clearTimeout(engineFeedbackTimerRef.current)
+        setEngineFeedback({ msg: String(msg), ok: ok !== false })
+        engineFeedbackTimerRef.current = setTimeout(function () { setEngineFeedback(null) }, 6000)
+      }
+
+      const toggleEngine = function (checked) {
+        if (engineBusy) return
+        setEngineBusy(true)
+        fetch('/api/auto-approve/rules', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ op: 'set', kind: 'engineEnabled', value: Boolean(checked) }),
+        }).then(function (r) { return r.json() }).then(function (res) {
+          if (res && res.ok) {
+            showEngineFeedback(checked ? '引擎已启用' : '引擎已关闭')
+          } else {
+            showEngineFeedback((res && res.error) || '操作失败', false)
+          }
+          load()
+        }).catch(function (e) {
+          showEngineFeedback('请求失败：' + String((e && e.message) || e), false)
+        }).finally(function () { setEngineBusy(false) })
+      }
+
+      const engineAction = function (action) {
+        if (engineBusy) return
+        setEngineBusy(true)
+        fetch('/api/auto-approve/engine', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ action: action }),
+        }).then(function (r) { return r.json() }).then(function (res) {
+          if (res && res.ok) {
+            if (action === 'download') {
+              if (res.alreadyEnabled) showEngineFeedback('引擎已启用（cc-safety-net@' + String(res.version || '') + '）')
+              else if (res.alreadyInstalled) showEngineFeedback('引擎已启用（使用已安装版本 cc-safety-net@' + String(res.version || '') + '）')
+              else showEngineFeedback('引擎已下载并启用：cc-safety-net@' + String(res.version || ''))
+            } else if (action === 'update') {
+              if (res.changed) showEngineFeedback('引擎已更新至：cc-safety-net@' + String(res.version || ''))
+              else showEngineFeedback('引擎已经是最新版（cc-safety-net@' + String(res.version || '') + '）')
+            } else if (action === 'uninstall') {
+              showEngineFeedback('引擎已卸载，并已自动关闭引擎开关')
+            } else {
+              showEngineFeedback('操作完成')
+            }
+          } else {
+            showEngineFeedback((res && res.error) || '引擎操作失败', false)
+          }
+          load()
+        }).catch(function (e) {
+          showEngineFeedback('引擎请求失败：' + String((e && e.message) || e), false)
+        }).finally(function () { setEngineBusy(false); setConfirmUninstall(false) })
+      }
+
       if (!snapshot) {
         return React.createElement('div', { className: 'ag-set' },
           React.createElement('div', { className: error ? 'ag-set-err' : 'ag-set-ok' }, error || '加载中…'))
@@ -922,7 +1007,7 @@ window.__ModuleLoader__.load({
       const setup = snapshot.setup || { configured: false }
       const predefined = snapshot.predefined || {}
       const preDeny = new Set(predefined.denyKeywords || [])
-      const preAllow = (predefined.allowRules || []).map(function (r) { return JSON.stringify(r) })
+      const preAllow = new Set((predefined.allowRules || []).map(ruleSig))
       const preHard = new Set(predefined.hardCategories || [])
       const learnStats = snapshot.learning && snapshot.learning.stats ? snapshot.learning.stats : {}
       const learnHistory = snapshot.learning && snapshot.learning.history ? snapshot.learning.history : {}
@@ -1069,6 +1154,159 @@ window.__ModuleLoader__.load({
           ),
         ),
 
+        // ---- 安全策略与功能开关 ----
+        React.createElement('div', { className: 'ag-set-card' },
+          React.createElement('div', { className: 'ag-set-card-head' },
+            React.createElement('div', { className: 'ag-set-card-title' }, '安全策略与功能开关'),
+            React.createElement('p', { className: 'ag-set-card-sub' },
+              '开关即时生效（热更新），保存到本插件的 allowlist.json；不会修改 DSH 的其它配置。')),
+          React.createElement('div', { className: 'ag-set-row' },
+            React.createElement('label', { className: 'ag-set-switch' },
+              React.createElement('input', {
+                type: 'checkbox', className: 'ag-set-check',
+                checked: cfg.dangerFullAccessRequiresHuman !== false,
+                disabled: busy,
+                'aria-label': 'danger-full-access 必须人工',
+                onChange: function (e) {
+                  api({ op: 'set', kind: 'dangerFullAccessRequiresHuman', value: Boolean(e.target.checked) })
+                },
+              }),
+              React.createElement('span', { className: 'ag-set-switch-text' },
+                React.createElement('span', null, 'danger-full-access 必须人工'),
+                React.createElement('span', { className: 'ag-set-switch-sub' },
+                  '开启时，目标为 danger-full-access 的请求不再交给 Flash、白名单规则或学习机制自动放行，一律转人工确认（DENY 危险词仍优先记录；用户在本轮审批卡选择的本轮全批准除外）。默认开启。'),
+              ),
+            ),
+          ),
+          React.createElement('div', { className: 'ag-set-row' },
+            React.createElement('label', { className: 'ag-set-switch' },
+              React.createElement('input', {
+                type: 'checkbox', className: 'ag-set-check',
+                checked: cfg.turnGrantEnabled !== false,
+                disabled: busy,
+                'aria-label': '允许本轮对话全部批准',
+                onChange: function (e) {
+                  api({ op: 'set', kind: 'turnGrantEnabled', value: Boolean(e.target.checked) })
+                },
+              }),
+              React.createElement('span', { className: 'ag-set-switch-text' },
+                React.createElement('span', null, '允许「本轮对话全部批准」'),
+                React.createElement('span', { className: 'ag-set-switch-sub' },
+                  '关闭后，人工审批卡只保留「拒绝 / 允许一次」，不再提供本轮全批准选项；已启用或待启用的授权立即失效，接口也拒绝新的授权。默认开启。'),
+              ),
+            ),
+          ),
+          React.createElement('div', { className: 'ag-set-row' },
+            React.createElement('label', { className: 'ag-set-switch' },
+              React.createElement('input', {
+                type: 'checkbox', className: 'ag-set-check',
+                checked: !(cfg.learning && cfg.learning.enabled === false),
+                disabled: busy,
+                'aria-label': '启用学习与同类自动放行',
+                onChange: function (e) {
+                  api({ op: 'set', kind: 'learningEnabled', value: Boolean(e.target.checked) })
+                },
+              }),
+              React.createElement('span', { className: 'ag-set-switch-text' },
+                React.createElement('span', null, '启用学习与同类自动放行'),
+                React.createElement('span', { className: 'ag-set-switch-sub' },
+                  '开启时，非 danger-full-access 模式下的 neutral 操作按阈值计数：同一理由确认满 N 次后，理由完全一致或 Flash 判为同类才自动放行。关闭后 neutral 一律人工确认，不计数、不自动放行，已有计数与样本不再触发自动放行。默认开启。'),
+              ),
+            ),
+          ),
+          React.createElement('div', { className: 'ag-set-row' },
+            React.createElement('label', { className: 'ag-set-switch' },
+              React.createElement('input', {
+                type: 'checkbox', className: 'ag-set-check',
+                checked: cfg.toolGuardEnabled !== false,
+                disabled: busy,
+                'aria-label': '工具调用前守卫',
+                onChange: function (e) {
+                  api({ op: 'set', kind: 'toolGuardEnabled', value: Boolean(e.target.checked) })
+                },
+              }),
+              React.createElement('span', { className: 'ag-set-switch-text' },
+                React.createElement('span', null, '工具调用前守卫（真实参数）'),
+                React.createElement('span', { className: 'ag-set-switch-sub' },
+                  '开启时在工具执行前检查真实参数：内置规则分析 pwsh/bash 命令（阻止破坏性 Git/递归强删/远程脚本/磁盘操作、敏感凭据路径访问等），read/write/edit/apply_patch/glob/grep 阻止访问或修改 .env、.ssh、.aws、.npmrc 等敏感路径，并禁止工具修改本插件 ~/.dsh/auto-approve 配置目录；参数缺失或分析失败按失败关闭拒绝。默认开启，热更新。'),
+              ),
+            ),
+          ),
+          feedback
+            ? React.createElement('div', { className: feedback.ok ? 'ag-set-ok' : 'ag-set-err', role: 'status' }, feedback.msg)
+            : null,
+        ),
+
+        // ---- 可选解析引擎（cc-safety-net，不随插件打包） ----
+        React.createElement('div', { className: 'ag-set-card' },
+          React.createElement('div', { className: 'ag-set-card-head' },
+            React.createElement('div', { className: 'ag-set-card-title' }, '高级命令解析引擎（可选）'),
+            React.createElement('p', { className: 'ag-set-card-sub' },
+              'cc-safety-net 是开源的 shell 语法解析引擎（MIT），不随本插件打包，也不会在安装插件时自动下载。未下载或关闭开关时，插件完全使用内置规则正常运行；开启后，pwsh/bash 命令会同时经过 cc-safety-net 解析，拒绝结果与内置规则叠加生效。下载/更新从 registry.npmjs.org 获取官方包并校验 sha1/sha512 integrity，存放于 ~/.dsh/auto-approve/engines/cc-safety-net。')),
+          React.createElement('div', { className: 'ag-set-row' },
+            React.createElement('label', { className: 'ag-set-switch' },
+              React.createElement('input', {
+                type: 'checkbox', className: 'ag-set-check',
+                checked: cfg.engineEnabled === true,
+                disabled: busy || engineBusy,
+                'aria-label': '启用 cc-safety-net 解析引擎',
+                onChange: function (e) {
+                  toggleEngine(Boolean(e.target.checked))
+                },
+              }),
+              React.createElement('span', { className: 'ag-set-switch-text' },
+                React.createElement('span', null, '启用 cc-safety-net 解析引擎（高级）'),
+                React.createElement('span', { className: 'ag-set-switch-sub' },
+                  '只对 pwsh/bash 命令生效；开关可随时切换，关闭后保留已下载文件但不再调用引擎。引擎启用但未安装时继续使用内置规则；启用且已安装但加载失败时，shell 命令按失败关闭拒绝。'),
+              ),
+            ),
+          ),
+          React.createElement('div', { className: 'ag-set-row' },
+            React.createElement('button', {
+              type: 'button', className: 'ag-set-btn ag-set-btn-primary',
+              disabled: busy || engineBusy,
+              onClick: function () { engineAction('download') },
+            }, engineBusy ? '处理中…' : '下载引擎'),
+            React.createElement('button', {
+              type: 'button', className: 'ag-set-btn',
+              disabled: busy || engineBusy,
+              onClick: function () { engineAction('update') },
+            }, '更新引擎'),
+            React.createElement('button', {
+              type: 'button', className: 'ag-set-btn ag-set-btn-danger',
+              disabled: busy || engineBusy || confirmUninstall || !(engineStatus && engineStatus.installed),
+              onClick: function () { setEngineFeedback(null); setConfirmUninstall(true) },
+            }, '卸载引擎'),
+            React.createElement('span', { className: 'ag-set-item-meta' },
+              !engineStatus
+                ? '正在读取引擎状态…'
+                : (engineStatus.error
+                  ? ('引擎状态：' + engineStatus.error)
+                  : ('已安装：' + (engineStatus.installed ? ('cc-safety-net@' + engineStatus.version) : '未安装') +
+                    ' · 开关：' + (engineStatus.enabled ? '开启' : '关闭') +
+                    (engineStatus.loaded ? ' · 已加载' : ' · 未加载')))),
+          ),
+          confirmUninstall
+            ? React.createElement('div', { className: 'ag-set-row' },
+                React.createElement('p', { className: 'ag-set-note', role: 'alert', style: { flex: '1 1 100%' } },
+                  '确认卸载 cc-safety-net 解析引擎？将删除本地已下载的引擎文件，并自动关闭引擎开关；插件内置规则仍会继续生效。'),
+                React.createElement('button', {
+                  type: 'button', className: 'ag-set-btn ag-set-btn-danger',
+                  disabled: busy || engineBusy,
+                  onClick: function () { engineAction('uninstall') },
+                }, engineBusy ? '处理中…' : '确认卸载并关闭引擎'),
+                React.createElement('button', {
+                  type: 'button', className: 'ag-set-btn',
+                  disabled: busy || engineBusy,
+                  onClick: function () { setConfirmUninstall(false) },
+                }, '取消'),
+              )
+            : null,
+          engineFeedback
+            ? React.createElement('div', { className: engineFeedback.ok ? 'ag-set-ok' : 'ag-set-err', role: 'status' }, engineFeedback.msg)
+            : null,
+        ),
+
         // ---- 判定模型卡片 ----
         React.createElement('div', { className: 'ag-set-card' },
           React.createElement('div', { className: 'ag-set-card-head' },
@@ -1123,7 +1361,7 @@ window.__ModuleLoader__.load({
           React.createElement('div', { className: 'ag-set-card-head' },
             React.createElement('div', { className: 'ag-set-card-title' }, '当前判定管道'),
             React.createElement('p', { className: 'ag-set-card-sub' },
-              '每次沙箱越界按下述链路判定，下面的配置卡片按管道顺序排列：')),
+              '每次沙箱越界按以下顺序判定：本轮全批准（若已开启）→ 危险词 → 永久人工规则 → danger-full-access 强制人工（若开启）→ 白名单 → Flash → 硬风险/未知类别 → 学习沉淀。下面的配置卡片按管道顺序排列：')),
           React.createElement('div', { className: 'ag-set-grid' },
             (cfg.hardCategories || []).map(function (c) {
               const isPre = preHard.has(c)
@@ -1138,10 +1376,11 @@ window.__ModuleLoader__.load({
             React.createElement('div', { className: 'ag-set-card-title' },
               React.createElement('span', { className: 'ag-set-stage' }, '① DENY 层'),
               '黑名单 · 不可逆危险词'),
-            React.createElement('p', { className: 'ag-set-card-sub' }, '管道第一步：命中即转人工（fail-safe，最高优先）。可添加自定义危险词；删除预置词有风险，请谨慎。')),
+            React.createElement('p', { className: 'ag-set-card-sub' },
+              '管道第一步：命中即转人工（fail-safe，最高优先）。普通英文单词按词边界匹配（如 format 不再误伤 information/formatting），含空格/标点的短语与中文按归一化子串匹配；以 re: 开头按正则匹配。可添加自定义危险词或 re:正则；删除预置词有风险，请谨慎。')),
           React.createElement('div', { className: 'ag-set-row' },
             React.createElement('input', {
-              className: 'ag-set-input', value: newKeyword, placeholder: '输入危险词，如 sudo rm',
+              className: 'ag-set-input', value: newKeyword, placeholder: '输入危险词或 re:正则，如 sudo rm',
               onChange: function (e) { setNewKeyword(e.target.value) },
               onKeyDown: function (e) { if (e.key === 'Enter' && newKeyword.trim()) { api({ op: 'add', kind: 'denyKeywords', value: newKeyword.trim() }); setNewKeyword('') } },
             }),
@@ -1171,61 +1410,14 @@ window.__ModuleLoader__.load({
               ),
         ),
 
-        // ---- 白名单（allowRules） ----
-        React.createElement('div', { className: 'ag-set-card' },
-          React.createElement('div', { className: 'ag-set-card-head' },
-            React.createElement('div', { className: 'ag-set-card-title' },
-              React.createElement('span', { className: 'ag-set-stage' }, '② 白名单层'),
-              '白名单 · 自动放行规则'),
-            React.createElement('p', { className: 'ag-set-card-sub' },
-              '管道第二步：命中规则直接自动放行（不过 Flash）。示例：tool=edit + mode=danger-full-access → 所有工作区外 edit 自动放行。')),
-          React.createElement('div', { className: 'ag-set-row' },
-            React.createElement('input', { className: 'ag-set-input', style: { width: 110 }, placeholder: 'tool', value: newRule.tool, onChange: function (e) { setNewRule(Object.assign({}, newRule, { tool: e.target.value })) } }),
-            React.createElement('input', { className: 'ag-set-input', style: { width: 150 }, placeholder: 'mode（可选）', value: newRule.mode, onChange: function (e) { setNewRule(Object.assign({}, newRule, { mode: e.target.value })) } }),
-            React.createElement('input', { className: 'ag-set-input', style: { width: 110 }, placeholder: 'category（可选）', value: newRule.category, onChange: function (e) { setNewRule(Object.assign({}, newRule, { category: e.target.value })) } }),
-            React.createElement('input', { className: 'ag-set-input', style: { width: 130 }, placeholder: 'contains（可选）', value: newRule.contains, onChange: function (e) { setNewRule(Object.assign({}, newRule, { contains: e.target.value })) } }),
-            React.createElement('button', {
-              type: 'button', className: 'ag-set-btn ag-set-btn-primary', disabled: busy || !(newRule.tool || newRule.mode || newRule.category || newRule.contains),
-              onClick: submitNewRule,
-            }, '添加'),
-          ),
-          (cfg.allowRules || []).length === 0
-            ? React.createElement('div', { className: 'ag-set-empty' }, '无白名单规则')
-            : React.createElement('div', { className: 'ag-set-list' },
-                cfg.allowRules.map(function (rule, idx) {
-                  const parts = []
-                  if (rule.tool) parts.push('tool=' + rule.tool)
-                  if (rule.mode) parts.push('mode=' + rule.mode)
-                  if (rule.category) parts.push('category=' + rule.category)
-                  if (rule.contains) parts.push('contains=' + rule.contains)
-                  if (rule.exactHash) parts.push('exactHash=' + String(rule.exactHash).slice(0, 12) + '…（完整理由精确匹配）')
-                  const label = parts.join('  ') || '(任意)'
-                  const src = ruleSource(rule)
-                  const isPre = preAllow.indexOf(JSON.stringify({ mode: rule.mode, description: rule.description })) >= 0 || (rule.mode === 'workspace-write' && !rule.tool && !rule.category && !rule.contains)
-                  return React.createElement('div', { className: 'ag-set-item', key: idx },
-                    React.createElement('span', { className: 'ag-set-item-label' }, label),
-                    rule.description ? React.createElement('span', { className: 'ag-set-item-meta' }, rule.description) : null,
-                    RULE_SOURCE_TAGS[src] || RULE_SOURCE_TAGS.default,
-                    React.createElement('button', {
-                      type: 'button', className: 'ag-set-item-del', title: '删除', 'aria-label': '删除规则',
-                      onClick: function () {
-                        if (isPre && !window.confirm('删除预置白名单规则后，相应的 workspace-write 请求会重新交给 Flash 判定，确定删除？')) return
-                        api({ op: 'remove', kind: 'allowRules', value: { tool: rule.tool, mode: rule.mode, category: rule.category, contains: rule.contains, exactHash: rule.exactHash } })
-                      },
-                    }, '✕'),
-                  )
-                }),
-              ),
-        ),
-
         // ---- 永久人工（denyRules） ----
         React.createElement('div', { className: 'ag-set-card' },
           React.createElement('div', { className: 'ag-set-card-head' },
             React.createElement('div', { className: 'ag-set-card-title' },
-              React.createElement('span', { className: 'ag-set-stage' }, '③ denyRules 层'),
+              React.createElement('span', { className: 'ag-set-stage' }, '② 永久人工层'),
               '永久人工 · 拒绝升级规则'),
             React.createElement('p', { className: 'ag-set-card-sub' },
-              '管道第三步：neutral 操作被你拒绝后自动升级到这里，命中直接转人工（永不自动放行）。硬风险类别（删除/凭据/远程/系统/批量）本身永久人工，不在此记录。可手动移除。')),
+              '管道第二步：neutral 操作被你拒绝后自动升级到这里；命中直接转人工，优先于白名单与 Flash，永不自动放行（用户在本轮审批卡显式选择的本轮全批准除外）。匹配不依赖模型给出的风险类别。硬风险类别（删除/凭据/远程/系统/批量）本身永久人工，不在此记录。可手动移除。')),
           (cfg.denyRules || []).length === 0
             ? React.createElement('div', { className: 'ag-set-empty' }, '无升级规则（硬风险类别本就永久人工，不在此记录）')
             : React.createElement('div', { className: 'ag-set-list' },
@@ -1249,32 +1441,48 @@ window.__ModuleLoader__.load({
               ),
         ),
 
-        // ---- 学习状态（⑤ 学习沉淀） ----
+        // ---- 白名单（allowRules） ----
         React.createElement('div', { className: 'ag-set-card' },
           React.createElement('div', { className: 'ag-set-card-head' },
             React.createElement('div', { className: 'ag-set-card-title' },
-              React.createElement('span', { className: 'ag-set-stage' }, '⑤ 学习沉淀'),
-              '正在学习'),
+              React.createElement('span', { className: 'ag-set-stage' }, '③ 白名单层'),
+              '白名单 · 自动放行规则'),
             React.createElement('p', { className: 'ag-set-card-sub' },
-              '中立操作人工确认制：同一「工具|模式|类别」每确认一次计数 +1，满 ' + cfg.riskyThreshold + ' 次后，只有理由完全一致或 Flash 判为同类才自动放行并沉淀精确规则；否则仍转人工。若学习有误可终止（删除计数与样本）。')),
-          statKeys.length === 0
-            ? React.createElement('div', { className: 'ag-set-empty' }, '暂无正在学习的内容')
-            : React.createElement('div', { className: 'ag-set-learn' },
-                statKeys.map(function (k) {
-                  const samples = (learnHistory[k] || []).map(function (s) { return (s && (s.fp || s.ctx)) || '' }).join(' / ').slice(0, 160)
-                  return React.createElement('div', { className: 'ag-set-learn-item', key: k },
-                    React.createElement('div', { className: 'ag-set-learn-info' },
-                      React.createElement('span', { className: 'ag-set-learn-key' }, k),
-                      React.createElement('span', { className: 'ag-set-learn-sub' },
-                        '已确认 ' + learnStats[k] + '/' + cfg.riskyThreshold + (samples ? ' · ' + samples : '')),
-                    ),
+              '管道第三步（位于危险词、永久人工与 danger-full-access 强制人工之后）：命中规则直接自动放行（不过 Flash）。默认仅放行文件编辑类工具（apply_patch / edit / write）的 workspace-write；宽规则会跳过 Flash 与硬风险类别，但仍受前三层约束。')),
+          React.createElement('div', { className: 'ag-set-row' },
+            React.createElement('input', { className: 'ag-set-input', style: { width: 110 }, placeholder: 'tool', value: newRule.tool, onChange: function (e) { setNewRule(Object.assign({}, newRule, { tool: e.target.value })) } }),
+            React.createElement('input', { className: 'ag-set-input', style: { width: 150 }, placeholder: 'mode（可选）', value: newRule.mode, onChange: function (e) { setNewRule(Object.assign({}, newRule, { mode: e.target.value })) } }),
+            React.createElement('input', { className: 'ag-set-input', style: { width: 110 }, placeholder: 'category（可选）', value: newRule.category, onChange: function (e) { setNewRule(Object.assign({}, newRule, { category: e.target.value })) } }),
+            React.createElement('input', { className: 'ag-set-input', style: { width: 130 }, placeholder: 'contains（可选）', value: newRule.contains, onChange: function (e) { setNewRule(Object.assign({}, newRule, { contains: e.target.value })) } }),
+            React.createElement('button', {
+              type: 'button', className: 'ag-set-btn ag-set-btn-primary', disabled: busy || !(newRule.tool || newRule.mode || newRule.category || newRule.contains),
+              onClick: submitNewRule,
+            }, '添加'),
+          ),
+          (cfg.allowRules || []).length === 0
+            ? React.createElement('div', { className: 'ag-set-empty' }, '无白名单规则')
+            : React.createElement('div', { className: 'ag-set-list' },
+                cfg.allowRules.map(function (rule, idx) {
+                  const parts = []
+                  if (rule.tool) parts.push('tool=' + rule.tool)
+                  if (rule.mode) parts.push('mode=' + rule.mode)
+                  if (rule.category) parts.push('category=' + rule.category)
+                  if (rule.contains) parts.push('contains=' + rule.contains)
+                  if (rule.exactHash) parts.push('exactHash=' + String(rule.exactHash).slice(0, 12) + '…（完整理由精确匹配）')
+                  const label = parts.join('  ') || '(任意)'
+                  const src = ruleSource(rule)
+                  const isPre = preAllow.has(ruleSig(rule))
+                  return React.createElement('div', { className: 'ag-set-item', key: idx },
+                    React.createElement('span', { className: 'ag-set-item-label' }, label),
+                    rule.description ? React.createElement('span', { className: 'ag-set-item-meta' }, rule.description) : null,
+                    RULE_SOURCE_TAGS[src] || RULE_SOURCE_TAGS.default,
                     React.createElement('button', {
-                      type: 'button', className: 'ag-set-learn-stop', title: '终止学习（删除计数与样本）',
+                      type: 'button', className: 'ag-set-item-del', title: '删除', 'aria-label': '删除规则',
                       onClick: function () {
-                        if (!window.confirm('终止「' + k + '」的学习？将删除其确认计数与样本。')) return
-                        api({ op: 'remove', kind: 'learning', value: k })
+                        if (isPre && !window.confirm('删除预置白名单规则后，对应文件编辑工具的 workspace-write 请求会重新交给 Flash 判定（若开启 danger-full-access 必须人工，该模式仍会转人工），确定删除？')) return
+                        api({ op: 'remove', kind: 'allowRules', value: { tool: rule.tool, mode: rule.mode, category: rule.category, contains: rule.contains, exactHash: rule.exactHash } })
                       },
-                    }, '终止'),
+                    }, '✕'),
                   )
                 }),
               ),
@@ -1287,7 +1495,7 @@ window.__ModuleLoader__.load({
               React.createElement('span', { className: 'ag-set-stage' }, '④ Flash 判定'),
               '阈值与超时'),
             React.createElement('p', { className: 'ag-set-card-sub' },
-              '确认阈值 N 与 Flash 判断超时：同一类操作确认满 N 次后，理由完全一致或 Flash 判同类才自动放行；超时自动重试 1 次，仍失败转人工。')),
+              '确认阈值 N 与 Flash 判断超时：仅开启学习且目标模式不是 danger-full-access 时，同一类操作确认满 N 次后，理由完全一致或 Flash 判同类才自动放行；超时自动重试 1 次，仍失败转人工。开启「danger-full-access 必须人工」时，该模式不进入 Flash。')),
           React.createElement('div', { className: 'ag-set-row' },
             React.createElement('span', { className: 'ag-set-item-meta' }, '确认阈值 N：'),
             React.createElement('input', {
@@ -1311,6 +1519,37 @@ window.__ModuleLoader__.load({
               onClick: function () { api({ op: 'set', kind: 'judgeTimeoutMs', value: Number(timeoutMs) }) },
             }, '保存'),
           ),
+        ),
+
+        // ---- 学习状态（⑤ 学习沉淀） ----
+        React.createElement('div', { className: 'ag-set-card' },
+          React.createElement('div', { className: 'ag-set-card-head' },
+            React.createElement('div', { className: 'ag-set-card-title' },
+              React.createElement('span', { className: 'ag-set-stage' }, '⑤ 学习沉淀'),
+              '正在学习'),
+            React.createElement('p', { className: 'ag-set-card-sub' },
+              '中立操作人工确认制：仅开启学习且目标模式不是 danger-full-access 时，同一「工具|模式|类别」每确认一次计数 +1，满 ' + cfg.riskyThreshold + ' 次后，只有理由完全一致或 Flash 判为同类才自动放行并沉淀精确规则；否则仍转人工。关闭学习后已有计数与样本也不会再触发自动放行。若学习有误可终止（删除计数与样本）。')),
+          statKeys.length === 0
+            ? React.createElement('div', { className: 'ag-set-empty' }, '暂无正在学习的内容')
+            : React.createElement('div', { className: 'ag-set-learn' },
+                statKeys.map(function (k) {
+                  const samples = (learnHistory[k] || []).map(function (s) { return (s && (s.fp || s.ctx)) || '' }).join(' / ').slice(0, 160)
+                  return React.createElement('div', { className: 'ag-set-learn-item', key: k },
+                    React.createElement('div', { className: 'ag-set-learn-info' },
+                      React.createElement('span', { className: 'ag-set-learn-key' }, k),
+                      React.createElement('span', { className: 'ag-set-learn-sub' },
+                        '已确认 ' + learnStats[k] + '/' + cfg.riskyThreshold + (samples ? ' · ' + samples : '')),
+                    ),
+                    React.createElement('button', {
+                      type: 'button', className: 'ag-set-learn-stop', title: '终止学习（删除计数与样本）',
+                      onClick: function () {
+                        if (!window.confirm('终止「' + k + '」的学习？将删除其确认计数与样本。')) return
+                        api({ op: 'remove', kind: 'learning', value: k })
+                      },
+                    }, '终止'),
+                  )
+                }),
+              ),
         ),
 
         // ---- 反馈 ----

@@ -18,7 +18,7 @@ writeFileSync(join(process.env.DSH_PROFILE_DIR, 'cordis.patch.yml'), '[]\n', 'ut
 const ROOT = fileURLToPath(new URL('../', import.meta.url))
 const manifest = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
 assert.equal(manifest.name, 'dsh-approval-auto')
-assert.equal(manifest.version, '1.0.3')
+assert.equal(manifest.version, '1.0.4')
 assert.equal(manifest.engines && manifest.engines.dsh, '^0.4.0-alpha.2', 'engines.dsh must declare the supported DSH range')
 assert.equal(manifest.dsh.bundle.patch, './cordis.patch.yml')
 const patch = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')
@@ -91,6 +91,7 @@ assert.deepEqual([...routes.keys()].sort(), [
   '/api/auto-approve/diff', '/api/auto-approve/events', '/api/auto-approve/revert',
   '/api/auto-approve/rules', '/api/auto-approve/setup', '/api/auto-approve/snapshots-clear',
   '/api/auto-approve/snapshots-stats', '/api/auto-approve/turn-grant', '/api/auto-approve/models',
+  '/api/auto-approve/engine',
 ].sort(), 'plugin API routes registered')
 
 const session = { id: 'test-session', header: { cwd: TEST_HOME } }
@@ -99,22 +100,34 @@ const next = async () => { nextCalls++; return nextOutcome }
 const events = () => existsSync(join(DATA, 'events.jsonl')) ? readFileSync(join(DATA, 'events.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : []
 const audit = () => existsSync(join(DATA, 'audit.log')) ? readFileSync(join(DATA, 'audit.log'), 'utf8') : ''
 
-// 1. auto-approve + normal workspace-write escalation: deterministic allow by default rule, no human prompt.
+// 1. auto-approve + normal workspace-write escalation for file-edit tool: deterministic allow by narrowed default rule.
 currentPreset = 'auto-approve'
 nextOutcome = 'unavailable'
 nextCalls = 0
-let out = await approvalHandler(req('write_file', 'workspace-write', 'write notes.md inside the workspace'), next)
+let out = await approvalHandler(req('edit', 'workspace-write', 'write notes.md inside the workspace'), next)
 assert.equal(out, 'allowed-once')
 assert.equal(nextCalls, 0)
 assert.equal(presetArgs.at(-1), session, 'session object is passed to permissionPresets.current')
 assert.equal(events().at(-1).kind, 'auto')
 assert.equal(events().at(-1).verdict, 'rule')
-assert.match(audit(), /ALLOW\s+write_file mode=workspace-write \(rule:/)
+assert.match(audit(), /ALLOW\s+edit mode=workspace-write \(rule:/)
 
-// 2. auto-approve + risky danger-full-access request: mocked Flash says SAFE, allowed and recorded.
+// 1b. default policy: danger-full-access must go to human without calling Flash or allowing via broad rules.
 const allowPath = join(DATA, 'allowlist.json')
 const base = JSON.parse(readFileSync(allowPath, 'utf8'))
-writeFileSync(allowPath, JSON.stringify({ ...base, allowRules: [] }, null, 2), 'utf8')
+const llmBeforePolicy = llmRequests.length
+nextOutcome = 'unavailable'
+nextCalls = 0
+out = await approvalHandler(req('pwsh', 'danger-full-access', 'install project dependencies'), next)
+assert.equal(out, 'unavailable')
+assert.equal(nextCalls, 1)
+assert.equal(llmRequests.length, llmBeforePolicy, 'danger-full-access policy must run before Flash')
+assert.equal(events().at(-1).kind, 'manual-closed')
+assert.equal(events().at(-1).path, 'danger-full-access-policy')
+assert.match(audit(), /POLICY\s+pwsh mode=danger-full-access → 人工/)
+
+// 2. policy disabled: danger-full-access Flash SAFE is allowed and recorded.
+writeFileSync(allowPath, JSON.stringify({ ...base, allowRules: [], dangerFullAccessRequiresHuman: false }, null, 2), 'utf8')
 nextCalls = 0
 out = await approvalHandler(req('write_file', 'danger-full-access', 'write a scratch file under the project build folder'), next)
 assert.equal(out, 'allowed-once')
@@ -190,5 +203,5 @@ responseBody = ''
 await setupRoute.handler({ method: 'GET' }, { writeHead() {}, end(s) { responseBody += s || '' } })
 assert.equal(JSON.parse(responseBody).configured, true)
 
-console.log('PASS: 6 regression scenarios; temp home =', TEST_HOME)
+console.log('PASS: 7 regression scenarios; temp home =', TEST_HOME)
 console.log('events recorded =', events().length, '; audit lines =', audit().trim().split('\n').length)

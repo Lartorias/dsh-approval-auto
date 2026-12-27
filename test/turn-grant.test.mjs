@@ -33,7 +33,7 @@ function patchConfig(mut) {
   mut(cfg)
   writeFileSync(allowPath, JSON.stringify(cfg, null, 2) + '\n', 'utf8')
 }
-patchConfig((cfg) => { cfg.allowRules = []; cfg.learning = { enabled: false }; cfg.riskyThreshold = 3 })
+patchConfig((cfg) => { cfg.allowRules = []; cfg.learning = { enabled: false }; cfg.riskyThreshold = 3; cfg.dangerFullAccessRequiresHuman = false })
 
 let currentPreset = 'auto-approve'
 let nextOutcome = 'unavailable'

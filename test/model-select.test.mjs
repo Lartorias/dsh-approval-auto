@@ -27,6 +27,7 @@ const audit = () => existsSync(join(DATA, 'audit.log')) ? readFileSync(join(DATA
   const cfg = readAllow()
   cfg.allowRules = []
   cfg.learning = { enabled: false }
+  cfg.dangerFullAccessRequiresHuman = false
   writeFileSync(allowPath, JSON.stringify(cfg, null, 2) + '\n', 'utf8')
 }
 assert.equal(readAllow().judgeModel, null, 'default config must follow the global default model')

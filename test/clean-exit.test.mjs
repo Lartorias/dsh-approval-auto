@@ -141,23 +141,61 @@ const ENTRY = [
   assert.equal(fallback.configured, false)
 }
 
-// ── 7b. a permission entry whose defaultPreset points at auto-approve is a valid configuration, not legacy residue:
-//        removing the preset would make DSH fail with `unknown preset "auto-approve"` and block the plugin ──
+// ── 7b. defaultPreset pointing at legacy auto-approve is cleaned together with the preset:
+//        fall back to configured workspace-write (or drop defaultPreset when absent), never leave an unknown preset ──
 {
   const withDefault = ENTRY + '\n' + PRESET + '\n    defaultPreset: auto-approve\n'
   const quoted = ENTRY + '\n' + PRESET + '\n    defaultPreset: "auto-approve"\n'
   for (const text of [withDefault, quoted]) {
     const res = removeLegacyAutoApproveBlock(text)
-    assert.equal(res.changed, false, 'entry with defaultPreset auto-approve must never lose its auto-approve preset')
-    assert.equal(res.reason, 'default-preset-references-auto-approve')
-    assert.equal(res.text, text)
-    assert.equal(res.removedEntry, false)
+    assert.equal(res.changed, true, 'legacy preset must be removed even when defaultPreset referenced it')
+    assert.equal(res.removedEntry, true, 'entry containing only the legacy default template is removed as a whole')
+    assert.equal(res.text.includes('auto-approve'), false, 'no auto-approve preset or defaultPreset reference may remain')
+    assert.equal(res.text.includes('read-only:'), false, 'legacy default permission entry removed; DSH base defaults take over')
+    assert.equal(res.text.includes('defaultPreset:'), false)
+  }
+  const onlyReadOnly = [
+    '- id: permission',
+    "  name: '@deepseek-ai/dsh-permission-presets'",
+    '  config:',
+    '    presets:',
+    '      read-only:',
+    '        sandbox: read-only',
+    '        approval: ask',
+  ].join('\n') + '\n' + PRESET + '\n    defaultPreset: auto-approve\n'
+  {
+    const res = removeLegacyAutoApproveBlock(onlyReadOnly)
+    assert.equal(res.changed, true)
+    assert.equal(res.text.includes('auto-approve'), false)
+    assert.equal(res.text.includes('defaultPreset:'), false, 'without workspace-write configured, defaultPreset reference is removed')
+    assert.equal(res.text.includes('read-only:'), true)
   }
   const otherDefault = ENTRY + '\n' + PRESET + '\n    defaultPreset: workspace-write\n'
   const res = removeLegacyAutoApproveBlock(otherDefault)
   assert.equal(res.changed, true, 'a different defaultPreset does not reference auto-approve, legacy preset can still be cleaned')
   assert.equal(res.text.includes('auto-approve'), false)
-  assert.equal(res.text.includes('defaultPreset: workspace-write'), true)
+  assert.equal(res.removedEntry, true, 'entry matching the legacy default template plus defaultPreset is fully removed')
+  assert.equal(res.text.includes('defaultPreset: workspace-write'), false)
+  // customized preset with defaultPreset auto-approve stays untouched (user customization is valid config)
+  const custom = ENTRY + '\n      auto-approve:\n        sandbox: danger-full-access\n        approval: ask\n        name: 我的自定义自动审批\n    defaultPreset: auto-approve\n'
+  const customRes = removeLegacyAutoApproveBlock(custom)
+  assert.equal(customRes.changed, false)
+  assert.equal(customRes.reason, 'preset-customized')
+  assert.equal(customRes.text, custom)
+  // Already-cleaned legacy entry (base default template + defaultPreset workspace-write) must be removed too,
+  // otherwise it keeps overriding the bundle patch owned presets in the user profile.
+  const cleanedLegacy = ENTRY + '\n    defaultPreset: workspace-write\n'
+  const cleanedRes = removeLegacyAutoApproveBlock(cleanedLegacy)
+  assert.equal(cleanedRes.changed, true)
+  assert.equal(cleanedRes.removedEntry, true)
+  assert.equal(cleanedRes.reason, 'legacy-default-permission-entry-removed')
+  assert.equal(cleanedRes.text.includes('permission'), false)
+  // DSH/user-formatted YAML may use double quotes around the package name.
+  const doubleQuotedName = ENTRY.replace("name: '@deepseek-ai/dsh-permission-presets'", 'name: "@deepseek-ai/dsh-permission-presets"')
+  const doubleRes = removeLegacyAutoApproveBlock(doubleQuotedName + '\n    defaultPreset: workspace-write\n')
+  assert.equal(doubleRes.changed, true, 'double-quoted package name must still match the legacy default template')
+  assert.equal(doubleRes.removedEntry, true)
+  assert.equal(doubleRes.text.includes('permission'), false)
 }
 
 // ── 8. dispose-time cleanup (new module instance with its own profile) removes the legacy block and keeps a backup ──
