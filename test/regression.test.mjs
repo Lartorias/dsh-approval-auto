@@ -18,7 +18,7 @@ writeFileSync(join(process.env.DSH_PROFILE_DIR, 'cordis.patch.yml'), '[]\n', 'ut
 const ROOT = fileURLToPath(new URL('../', import.meta.url))
 const manifest = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
 assert.equal(manifest.name, 'dsh-approval-auto')
-assert.equal(manifest.version, '1.0.4')
+assert.equal(manifest.version, '1.0.5')
 assert.equal(manifest.engines && manifest.engines.dsh, '^0.4.0-alpha.2', 'engines.dsh must declare the supported DSH range')
 assert.equal(manifest.dsh.bundle.patch, './cordis.patch.yml')
 const patch = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')

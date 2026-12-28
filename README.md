@@ -4,7 +4,7 @@
 
 DeepSeek Harness（DSH）的自动审批插件：在审批瀑布中预判风险，让安全操作自动放行，把有风险的操作交给人工，并记录每一次审批。
 
-> 当前版本 **1.0.4** · 完整版本记录见 [CHANGELOG.md](CHANGELOG.md) · 上游项目 [dsh-approval-gate](https://github.com/moon09300731/dsh-approval-gate)
+> 当前版本 **1.0.5** · 完整版本记录见 [CHANGELOG.md](CHANGELOG.md) · 上游项目 [dsh-approval-gate](https://github.com/moon09300731/dsh-approval-gate)
 
 ## 项目由来
 
@@ -12,14 +12,15 @@ DeepSeek Harness（DSH）的自动审批插件：在审批瀑布中预判风险�
 
 - 这是个人维护分支，**不是 DeepSeek 官方插件**，也不代表上游作者发布。
 - 原项目采用 MIT 许可证，原版权归原作者所有，详见 [LICENSE](LICENSE)。
-- npm 包名与插件标识为 `dsh-approval-auto`；GitHub 仓库名沿用 `Lartorias/dsh-approval-gate-fork`。
+- npm 包名与插件标识为 `dsh-approval-auto`；GitHub 仓库为 `Lartorias/dsh-approval-auto`（2026-12-28 由 `dsh-approval-gate-fork` 更名）。
 - 用户数据目录保持 `~/.dsh/auto-approve/`，权限预设名保持 `auto-approve`，旧数据可继续使用。
 
 ## 支持的 DSH 版本
 
 | 插件版本 | 支持的 DSH 版本 | 说明 |
 | --- | --- | --- |
-| 1.0.4 | 0.4.0-alpha.2、0.4.0-rc.1 | 当前版本；大更新：规则、危险词与学习防护修复，安全策略开关，工具调用前内置守卫与可选解析引擎管理，干净退出与旧版 profile 清理；已在 DSH 0.4.0-alpha.2、0.4.0-rc.1 实测 |
+| 1.0.5 | 0.4.0-alpha.2、0.4.0-rc.1 | 当前版本；GitHub 仓库更名为 `Lartorias/dsh-approval-auto`，同步更新 npm 元数据与安装文档；无运行时功能改动 |
+| 1.0.4 | 0.4.0-alpha.2、0.4.0-rc.1 | 大更新：规则、危险词与学习防护修复，安全策略开关，工具调用前内置守卫与可选解析引擎管理，干净退出与旧版 profile 清理；已在 DSH 0.4.0-alpha.2、0.4.0-rc.1 实测 |
 | 1.0.3 | 0.4.0-alpha.2 | 适配 `timer` → `std:timer` 服务键迁移与其它权限预设下的审批记录；已在 DSH 0.4.0-alpha.2 实测 |
 | 1.0.2 及以前（自 0.5.0-fork.1） | 0.4.0-alpha.1 | 使用旧的 `timer` 注入；在 DSH 0.4.0-alpha.2 上不会激活，请升级到 1.0.3 或 1.0.4 |
 
@@ -92,12 +93,12 @@ DeepSeek Harness（DSH）的自动审批插件：在审批瀑布中预判风险�
 ### 从 npm 安装（推荐）
 
 ```sh
-dsh plugin --profile desktop add dsh-approval-auto@1.0.4
+dsh plugin --profile desktop add dsh-approval-auto@1.0.5
 ```
 
-把 `desktop` 换成实际使用的 profile。省略 `@1.0.4` 会安装 registry 上的 `latest`；对外复现环境建议锁定版本。
+把 `desktop` 换成实际使用的 profile。省略 `@1.0.5` 会安装 registry 上的 `latest`；对外复现环境建议锁定版本。
 
-> 如果 npm registry 尚未出现 `1.0.4`（发布需要 npm 的 OTP/网页认证），请先使用下方「从 GitHub 安装（备选）」中的 `v1.0.4` 标签；上架后本节命令即可直接使用。
+> 如果 npm registry 尚未出现 `1.0.5`（发布需要 npm 的网页 2FA 认证），请先使用下方「从 GitHub 安装（备选）」中的 `v1.0.5` 标签；上架后本节命令即可直接使用。
 
 若此前装过上游 `dsh-approval-gate`，先移除旧包，避免同一审批瀑布上存在多个门控实现：
 
@@ -114,10 +115,10 @@ dsh plugin --profile desktop remove dsh-approval-gate
 ### 从 GitHub 安装（备选）
 
 ```sh
-dsh plugin --profile desktop add github:Lartorias/dsh-approval-gate-fork#v1.0.4
+dsh plugin --profile desktop add github:Lartorias/dsh-approval-auto#v1.0.5
 ```
 
-`#v1.0.4` 用于锁定已验证版本；`main` 分支跟随开发，不建议直接作为稳定版本的安装来源。
+`#v1.0.5` 用于锁定已验证版本；`main` 分支跟随开发，不建议直接作为稳定版本的安装来源。
 
 ### 升级
 
@@ -128,7 +129,7 @@ dsh plugin --profile desktop add dsh-approval-auto@<版本>
 或继续使用 GitHub 固定标签：
 
 ```sh
-dsh plugin --profile desktop add github:Lartorias/dsh-approval-gate-fork#<新标签>
+dsh plugin --profile desktop add github:Lartorias/dsh-approval-auto#<新标签>
 ```
 
 升级后如提示需要重新加载，按提示操作或重启 DSH。旧会话若未采用新预设，可能需要再次执行 `/permission auto-approve`。完整版本变化见 [CHANGELOG.md](CHANGELOG.md)。
@@ -178,5 +179,5 @@ npm test
 
 ## 版本记录与许可证
 
-- 当前版本：**1.0.4**。完整历史见 [CHANGELOG.md](CHANGELOG.md)。
+- 当前版本：**1.0.5**。完整历史见 [CHANGELOG.md](CHANGELOG.md)。
 - 许可证：MIT；原项目版权归 `moon09300731` 所有，详见 [LICENSE](LICENSE)。

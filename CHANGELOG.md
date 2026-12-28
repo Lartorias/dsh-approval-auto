@@ -6,6 +6,12 @@
 
 > 版本记录按发布时间从新到旧排列（最新在上）。
 
+## 1.0.5：GitHub 仓库更名为 dsh-approval-auto
+
+- **GitHub 仓库更名**：`Lartorias/dsh-approval-gate-fork` 更名为 `Lartorias/dsh-approval-auto`；旧仓库链接由 GitHub 自动重定向到新地址。
+- **元数据与文档**：`package.json` 的 `repository`、`homepage`、`bugs` 以及中英文 README 的项目说明、GitHub 固定标签安装/升级命令全部改为新仓库地址；版本升至 `1.0.5`。npm 包名、插件标识、用户数据目录（`~/.dsh/auto-approve/`）与权限预设名（`auto-approve`）均不变。
+- **兼容与验证**：无运行时功能改动；`npm test` 十二组全部通过。发布的 `1.0.5` 包内 `repository` 指回 `Lartorias/dsh-approval-auto`，用于同步 DSH Market 目录条目。
+
 ## 1.0.4：规则加固、工具调用前守卫、可选解析引擎与干净退出（大更新）
 
 > 本版本将 1.0.3 之后的全部改动合并为一次发布：规则与学习防护、安全策略开关、真实参数工具守卫、可选的 `cc-safety-net` 解析引擎管理，以及禁用/卸载时的完整清理。

@@ -6,6 +6,12 @@
 
 > Release notes are ordered from newest to oldest, with the latest release at the top.
 
+## 1.0.5: GitHub repository renamed to dsh-approval-auto
+
+- **GitHub repository rename**: `Lartorias/dsh-approval-gate-fork` is now `Lartorias/dsh-approval-auto`; GitHub redirects old repository links to the new address.
+- **Metadata and docs**: the `repository`, `homepage`, and `bugs` fields in `package.json`, plus the project notes and pinned GitHub tag install/upgrade commands in both README languages, now use the new repository URL; the version is bumped to `1.0.5`. The npm package name, plugin identifier, user data directory (`~/.dsh/auto-approve/`), and permission preset name (`auto-approve`) are unchanged.
+- **Compatibility and verification**: no runtime feature changes; all twelve `npm test` groups pass. The published `1.0.5` package points its `repository` field back at `Lartorias/dsh-approval-auto` for the matching DSH Market catalog entry update.
+
 ## 1.0.4: rule hardening, pre-execution tool guard, optional parser engine and clean exit (major update)
 
 > This release consolidates all changes after 1.0.3 into a single version: rule and learning safeguards, safety-policy switches, a real-argument tool guard, optional `cc-safety-net` parser-engine management, and complete cleanup on disable/uninstall.

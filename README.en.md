@@ -4,7 +4,7 @@
 
 Auto-approval plugin for DeepSeek Harness (DSH): it judges risk in the approval waterfall, auto-approves safe operations, sends risky ones to a human, and records every approval decision.
 
-> Current version **1.0.4** · Full release history in [CHANGELOG.en.md](CHANGELOG.en.md) · Upstream project [dsh-approval-gate](https://github.com/moon09300731/dsh-approval-gate)
+> Current version **1.0.5** · Full release history in [CHANGELOG.en.md](CHANGELOG.en.md) · Upstream project [dsh-approval-gate](https://github.com/moon09300731/dsh-approval-gate)
 
 ## Origin
 
@@ -12,14 +12,15 @@ Auto-approval plugin for DeepSeek Harness (DSH): it judges risk in the approval 
 
 - Personal fork — **not an official DeepSeek plugin**, nor a release by the upstream author.
 - Original project is MIT-licensed; original copyright remains with its author — see [LICENSE](LICENSE).
-- npm package / plugin identifier: `dsh-approval-auto`; GitHub repository remains `Lartorias/dsh-approval-gate-fork`.
+- npm package / plugin identifier: `dsh-approval-auto`; GitHub repository is `Lartorias/dsh-approval-auto` (renamed from `dsh-approval-gate-fork` on 2026-12-28).
 - User data remains under `~/.dsh/auto-approve/`, and the permission preset name remains `auto-approve`; existing data stays usable.
 
 ## Supported DSH versions
 
 | Plugin version | Supported DSH version | Notes |
 | --- | --- | --- |
-| 1.0.4 | 0.4.0-alpha.2, 0.4.0-rc.1 | Current release; major update: rule/danger-keyword/learning safeguards, safety-policy switches, built-in pre-execution tool guard and optional parser-engine management, clean exit and legacy profile cleanup; verified on DSH 0.4.0-alpha.2 and 0.4.0-rc.1 |
+| 1.0.5 | 0.4.0-alpha.2, 0.4.0-rc.1 | Current release; GitHub repository renamed to `Lartorias/dsh-approval-auto`, with npm metadata and install docs updated; no runtime feature changes |
+| 1.0.4 | 0.4.0-alpha.2, 0.4.0-rc.1 | Major update: rule/danger-keyword/learning safeguards, safety-policy switches, built-in pre-execution tool guard and optional parser-engine management, clean exit and legacy profile cleanup; verified on DSH 0.4.0-alpha.2 and 0.4.0-rc.1 |
 | 1.0.3 | 0.4.0-alpha.2 | Adapts the `timer` → `std:timer` service-key migration and records manual approvals under other permission presets; verified on DSH 0.4.0-alpha.2 |
 | 1.0.2 and earlier (since 0.5.0-fork.1) | 0.4.0-alpha.1 | Injects the old `timer` service; does not activate on DSH 0.4.0-alpha.2 — upgrade to 1.0.3 or 1.0.4 |
 
@@ -92,12 +93,12 @@ Besides the approval waterfall, the plugin registers a synchronous monotonic den
 ### From npm (recommended)
 
 ```sh
-dsh plugin --profile desktop add dsh-approval-auto@1.0.4
+dsh plugin --profile desktop add dsh-approval-auto@1.0.5
 ```
 
-Replace `desktop` with your profile name. Omitting `@1.0.4` installs the registry `latest`; pin an exact version for reproducible environments.
+Replace `desktop` with your profile name. Omitting `@1.0.5` installs the registry `latest`; pin an exact version for reproducible environments.
 
-> If `1.0.4` is not yet visible on the npm registry (publishing requires npm OTP / web authentication), install from the `v1.0.4` tag in "From GitHub (alternative)" below first; this command works as soon as the release is published.
+> If `1.0.5` is not yet visible on the npm registry (publishing requires npm web 2FA authentication), install from the `v1.0.5` tag in "From GitHub (alternative)" below first; this command works as soon as the release is published.
 
 If the upstream `dsh-approval-gate` bundle is installed, remove it first so only one approval gate is mounted:
 
@@ -114,10 +115,10 @@ Once enabled, the preset is supplied by the package automatically; no manual edi
 ### From GitHub (alternative)
 
 ```sh
-dsh plugin --profile desktop add github:Lartorias/dsh-approval-gate-fork#v1.0.4
+dsh plugin --profile desktop add github:Lartorias/dsh-approval-auto#v1.0.5
 ```
 
-Pin `#v1.0.4` for the verified release; `main` tracks development and is not recommended as a stable install source.
+Pin `#v1.0.5` for the verified release; `main` tracks development and is not recommended as a stable install source.
 
 ### Upgrade
 
@@ -128,7 +129,7 @@ dsh plugin --profile desktop add dsh-approval-auto@<version>
 Or keep using a pinned GitHub tag:
 
 ```sh
-dsh plugin --profile desktop add github:Lartorias/dsh-approval-gate-fork#<new-tag>
+dsh plugin --profile desktop add github:Lartorias/dsh-approval-auto#<new-tag>
 ```
 
 Restart DSH or follow the reload prompt after upgrading. Existing sessions may need `/permission auto-approve` again if they were not on the new preset. See [CHANGELOG.en.md](CHANGELOG.en.md) for version-by-version changes.
@@ -176,5 +177,5 @@ The tests use a temporary `DSH_HOME` and a mock Cordis context; they make no rea
 
 ## Version history and license
 
-- Current version: **1.0.4**. Full history in [CHANGELOG.en.md](CHANGELOG.en.md).
+- Current version: **1.0.5**. Full history in [CHANGELOG.en.md](CHANGELOG.en.md).
 - License: MIT. Original copyright belongs to `moon09300731`; see [LICENSE](LICENSE).
